@@ -1,1491 +1,1989 @@
+from __future__ import annotations
+
 import os
+import io
 import re
-import time
 import json
+import time
 import uuid
-import random
+import shutil
+import zipfile
+import hashlib
+import datetime as dt
 from dataclasses import dataclass
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+import streamlit as st
+
+# Optional imports
+try:
+    import yaml
+except Exception:
+    yaml = None  # type: ignore
+
+try:
+    import pandas as pd
+except Exception:
+    pd = None  # type: ignore
+
+try:
+    import altair as alt
+except Exception:
+    alt = None  # type: ignore
+
+try:
+    from PIL import Image
+except Exception:
+    Image = None  # type: ignore
+
+try:
+    import pytesseract
+except Exception:
+    pytesseract = None  # type: ignore
+
+try:
+    from pypdf import PdfReader
+except Exception:
+    PdfReader = None  # type: ignore
+
+try:
+    from pdf2image import convert_from_path
+except Exception:
+    convert_from_path = None  # type: ignore
+
+# Provider SDKs (optional)
+try:
+    from openai import OpenAI
+except Exception:
+    OpenAI = None  # type: ignore
+
+try:
+    from google import genai  # google-genai
+except Exception:
+    genai = None  # type: ignore
+
+try:
+    import anthropic
+except Exception:
+    anthropic = None  # type: ignore
 
 import requests
-import yaml
-import pandas as pd
-import streamlit as st
-import altair as alt
 
 
-# =========================
-# Page / App Config
-# =========================
-st.set_page_config(
-    page_title="WOW Agentic Ecology",
-    page_icon="🎨",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+# -------------------------
+# Constants / Configuration
+# -------------------------
 
-APP_VERSION = "1.0.2"
-DEFAULT_MAX_TOKENS = 12000
+APP_TITLE_EN = "Artistic Agentic Flow"
+APP_TITLE_ZH = "藝術代理工作流"
 
-MODEL_OPTIONS = [
-    "gpt-4o-mini",
-    "gpt-4.1-mini",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-3-flash-preview",
-    "claude-3-5-sonnet-latest",
-    "claude-3-5-haiku-latest",
-    "grok-4-fast-reasoning",
-    "grok-3-mini",
+ENV_KEYS = {
+    "openai": "OPENAI_API_KEY",
+    "gemini": "GEMINI_API_KEY",  # alternatively GOOGLE_API_KEY in some setups
+    "anthropic": "ANTHROPIC_API_KEY",
+    "grok": "GROK_API_KEY",      # alternatively XAI_API_KEY; keep configurable in Settings
+}
+
+MODEL_CATALOG = {
+    "openai": ["gpt-4o-mini", "gpt-4.1-mini"],
+    "gemini": ["gemini-2.5-flash", "gemini-3-flash-preview", "gemini-2.5-flash-lite"],
+    "anthropic": [
+        # Keep flexible; user can add in Settings. Examples:
+        "claude-3-5-sonnet-latest",
+        "claude-3-5-haiku-latest",
+    ],
+    "grok": ["grok-4-fast-reasoning", "grok-3-mini"],
+}
+
+MODEL_PROVIDER_HINTS = {}
+for p, models in MODEL_CATALOG.items():
+    for m in models:
+        MODEL_PROVIDER_HINTS[m] = p
+
+DEFAULT_IGNORES = {
+    ".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".cache", ".idea", ".vscode"
+}
+
+OCR_LANG_CHOICES = {
+    "English (eng)": "eng",
+    "Traditional Chinese (chi_tra)": "chi_tra",
+    "Simplified Chinese (chi_sim)": "chi_sim",
+    "Japanese (jpn)": "jpn",
+}
+
+UI_LANG = ["English", "繁體中文"]
+THEME_MODES = ["Light", "Dark"]
+
+PAINTER_STYLES = [
+    "Monet (Impressionist Mist)",
+    "Van Gogh (Impasto Night)",
+    "Picasso (Cubist Blocks)",
+    "Dali (Surreal Melt)",
+    "Klimt (Gilded Ornament)",
+    "Hokusai (Ukiyo-e Wave)",
+    "Frida Kahlo (Folk Vivid)",
+    "Rothko (Color Field)",
+    "Pollock (Action Splatter)",
+    "Vermeer (Candle Contrast)",
+    "Caravaggio (Chiaroscuro Noir)",
+    "Turner (Luminous Storm)",
+    "Matisse (Cutout Bold)",
+    "Rembrandt (Warm Depth)",
+    "Magritte (Clean Paradox)",
+    "Warhol (Pop Neon)",
+    "Basquiat (Neo-Expression)",
+    "Georgia O’Keeffe (Desert Bloom)",
+    "Edward Hopper (Quiet Urban)",
+    "Cyber-Brush (Synthwave Hybrid)",
 ]
 
-TAB_KEYS = ["workspace", "notes", "batch", "settings", "about"]
+# Minimal style token packs (CSS vars). Keep lightweight for Streamlit.
+STYLE_TOKENS = {
+    "Monet (Impressionist Mist)": dict(accent="#5DADE2", accent2="#82E0AA", bg="#F7FBFF", panel="#FFFFFF"),
+    "Van Gogh (Impasto Night)": dict(accent="#F1C40F", accent2="#2E86C1", bg="#0B1020", panel="#121A33"),
+    "Picasso (Cubist Blocks)": dict(accent="#E74C3C", accent2="#3498DB", bg="#F6F6F6", panel="#FFFFFF"),
+    "Dali (Surreal Melt)": dict(accent="#8E44AD", accent2="#F39C12", bg="#0E0B12", panel="#161020"),
+    "Klimt (Gilded Ornament)": dict(accent="#D4AF37", accent2="#7DCEA0", bg="#111111", panel="#1A1A1A"),
+    "Hokusai (Ukiyo-e Wave)": dict(accent="#2E86C1", accent2="#F5B041", bg="#F2FAFF", panel="#FFFFFF"),
+    "Frida Kahlo (Folk Vivid)": dict(accent="#E74C3C", accent2="#27AE60", bg="#FFF7F0", panel="#FFFFFF"),
+    "Rothko (Color Field)": dict(accent="#B03A2E", accent2="#1F618D", bg="#0F0F10", panel="#161617"),
+    "Pollock (Action Splatter)": dict(accent="#AF7AC5", accent2="#F7DC6F", bg="#101215", panel="#171A1F"),
+    "Vermeer (Candle Contrast)": dict(accent="#F5CBA7", accent2="#1F618D", bg="#0D0E12", panel="#141623"),
+    "Caravaggio (Chiaroscuro Noir)": dict(accent="#E67E22", accent2="#BDC3C7", bg="#050607", panel="#101114"),
+    "Turner (Luminous Storm)": dict(accent="#F39C12", accent2="#5DADE2", bg="#0D1117", panel="#121A24"),
+    "Matisse (Cutout Bold)": dict(accent="#E74C3C", accent2="#2ECC71", bg="#FCFCFC", panel="#FFFFFF"),
+    "Rembrandt (Warm Depth)": dict(accent="#D35400", accent2="#F5CBA7", bg="#0F0B08", panel="#18110C"),
+    "Magritte (Clean Paradox)": dict(accent="#34495E", accent2="#E74C3C", bg="#F7F9FB", panel="#FFFFFF"),
+    "Warhol (Pop Neon)": dict(accent="#FF2D95", accent2="#00D1FF", bg="#090A0F", panel="#12131A"),
+    "Basquiat (Neo-Expression)": dict(accent="#F1C40F", accent2="#E74C3C", bg="#111216", panel="#1A1C22"),
+    "Georgia O’Keeffe (Desert Bloom)": dict(accent="#C0392B", accent2="#27AE60", bg="#FFFBF4", panel="#FFFFFF"),
+    "Edward Hopper (Quiet Urban)": dict(accent="#2E4053", accent2="#AAB7B8", bg="#0F1216", panel="#171B20"),
+    "Cyber-Brush (Synthwave Hybrid)": dict(accent="#7C4DFF", accent2="#00E5FF", bg="#070712", panel="#101027"),
+}
 
-
-# =========================
-# i18n
-# =========================
 I18N = {
-    "en": {
-        "app_title": "WOW Agentic Ecology",
-        "sidebar_controls": "Controls",
-        "theme_mode": "Theme Mode",
-        "light": "Light",
-        "dark": "Dark",
+    "English": {
+        "title": APP_TITLE_EN,
+        "nav_dashboard": "Dashboard",
+        "nav_agents": "Agents",
+        "nav_pipeline": "Pipeline",
+        "nav_brain": "Brain",
+        "nav_notes": "AI Note Keeper",
+        "nav_directory": "Directory & OCR",
+        "nav_skill": "Skill Runner",
+        "nav_officer": "Officer Tools",
+        "nav_settings": "Settings",
+        "theme_mode": "Theme",
         "language": "Language",
-        "painter_style": "Painter Style",
-        "jackpot": "Jackpot (Random Style)",
-        "nav": "Navigation",
-        "workspace": "Workspace",
-        "notes": "AI Note Keeper",
-        "batch": "Batch Conveyor",
-        "settings": "Settings",
-        "about": "About",
-        "api_status": "API Key Status",
-        "env_detected": "From environment",
-        "needs_key": "Needs input",
-        "running": "RUNNING",
-        "complete": "COMPLETE",
-        "idle": "IDLE",
-        "error": "ERROR",
-        "dashboard": "WOW Dashboard",
-        "doc_ingest": "Ingestion",
-        "agent_chain": "Agent Chain",
-        "run_all": "Run All Steps",
-        "run_step": "Run Step",
-        "reset_chain": "Reset Chain Outputs",
-        "input_doc": "Document Input",
-        "upload_files": "Upload file(s)",
-        "paste_text": "Paste text",
-        "coral_format": "Coral Formatter",
-        "apply_coral": "Apply Coral Formatting",
-        "step_config": "Step Configuration",
-        "system_prompt": "System Prompt",
-        "user_prompt": "User Prompt",
+        "style": "Painter Style",
+        "jackpot": "Jackslot",
+        "provider_status": "Provider Status",
+        "configured_env": "Configured via Environment",
+        "missing_key": "Missing key",
+        "session_key": "Session key set",
+        "key_input": "Enter API key (stored in session only)",
+        "clear_session_key": "Clear session key",
         "model": "Model",
-        "temperature": "Temperature",
-        "max_tokens": "Max Tokens",
-        "step_input": "Resolved Input",
-        "step_output": "Model Output",
-        "edited_output": "Edited Output (handoff to next step)",
-        "view_mode": "View Mode",
-        "text": "Text",
-        "markdown": "Markdown",
-        "note_input": "Raw Note (Text / Markdown)",
-        "organize_note": "Organize into Markdown",
-        "keep_prompt": "Keep Prompt on Note (custom instruction)",
-        "apply_prompt": "Apply Prompt",
-        "ai_magics": "AI Magics",
-        "ai_formatting": "AI Formatting (Polish Markdown)",
-        "ai_keywords": "AI Keywords Highlighter",
-        "keywords": "Keywords (comma-separated)",
-        "keyword_color": "Keyword color",
-        "apply_keywords": "Highlight Keywords",
-        "history": "History",
-        "restore": "Restore",
-        "batch_upload": "Upload multiple files (simulation)",
-        "batch_actions": "Batch Actions (simulation)",
-        "trim": "Trim",
-        "summarize": "Summarize",
-        "build_toc": "Build TOC",
-        "skill_md": "SKILL.md",
-        "agents_yaml": "agents.yaml",
-        "security_note": "Privacy: Keys are stored only in Streamlit session memory (not persisted).",
-        "provider_keys": "Provider API Keys",
-        "gemini_key": "Gemini API Key",
-        "openai_key": "OpenAI API Key",
-        "anthropic_key": "Anthropic API Key",
-        "grok_key": "Grok (xAI) API Key",
-        "save_in_session": "Save in session",
+        "prompt": "Prompt",
+        "input": "Input",
+        "output": "Output",
+        "run": "Run",
+        "approve_next": "Approve as Next Input",
+        "edit_output": "Edit output",
+        "view": "View",
+        "text_view": "Text",
+        "markdown_view": "Markdown",
+        "render_preview": "Preview",
+        "logs": "Logs",
+        "export_logs": "Export logs",
+        "export_bundle": "Export session bundle",
+        "transform_to_md": "Transform to Markdown",
+        "tools": "Tools",
+        "ai_formatting": "AI Formatting",
+        "ai_keywords": "AI Keywords",
+        "ai_entities": "AI Entities (20)",
+        "ai_chat": "AI Chat",
+        "ai_summary": "AI Summary",
+        "ai_magic_action": "AI Magic: Action Forge",
+        "ai_magic_consistency": "AI Magic: Consistency Guardian",
+        "dir_mode": "Directory source",
+        "dir_mode_path": "Directory Path (local/container)",
+        "dir_mode_zip": "Upload zip (recommended on HF Spaces)",
+        "scan_dir": "Scan directory",
+        "download_md": "Download Markdown",
+        "pdf_ocr": "PDF OCR",
+        "pages": "Pages",
+        "languages": "OCR Languages",
+        "ocr_run": "Run OCR",
+        "skill_desc": "Skill description",
+        "skill_prompt": "Skill prompt template (optional)",
+        "doc_input": "Document input",
+        "skill_execute": "Execute skill",
+        "skill_composer": "WOW: Skill Composer",
+        "skill_qa": "WOW: Skill QA Harness",
+        "skill_multipass": "WOW: Skill Multi-Pass Transformer",
+        "space_fs_note": "On Hugging Face Spaces, local machine paths are not accessible. Upload a zip instead.",
     },
-    "zh-TW": {
-        "app_title": "WOW 代理生態系",
-        "sidebar_controls": "控制面板",
-        "theme_mode": "主題模式",
-        "light": "亮色",
-        "dark": "暗色",
+    "繁體中文": {
+        "title": APP_TITLE_ZH,
+        "nav_dashboard": "儀表板",
+        "nav_agents": "代理（逐步執行）",
+        "nav_pipeline": "管線（批次流程）",
+        "nav_brain": "大腦（聊天）",
+        "nav_notes": "AI 筆記管家",
+        "nav_directory": "目錄掃描與 OCR",
+        "nav_skill": "技能執行器",
+        "nav_officer": "稽核工具",
+        "nav_settings": "設定",
+        "theme_mode": "主題",
         "language": "語言",
-        "painter_style": "畫家風格",
-        "jackpot": "Jackpot（隨機風格）",
-        "nav": "導覽",
-        "workspace": "工作區",
-        "notes": "AI 筆記管家",
-        "batch": "批次輸送帶",
-        "settings": "設定",
-        "about": "關於",
-        "api_status": "API Key 狀態",
-        "env_detected": "已從環境變數取得",
-        "needs_key": "需要輸入",
-        "running": "執行中",
-        "complete": "完成",
-        "idle": "待命",
-        "error": "錯誤",
-        "dashboard": "WOW 儀表板",
-        "doc_ingest": "資料匯入",
-        "agent_chain": "代理鏈",
-        "run_all": "依序執行所有步驟",
-        "run_step": "執行此步驟",
-        "reset_chain": "重置代理輸出",
-        "input_doc": "文件輸入",
-        "upload_files": "上傳檔案",
-        "paste_text": "貼上文字",
-        "coral_format": "Coral 格式化",
-        "apply_coral": "套用 Coral 格式化",
-        "step_config": "步驟設定",
-        "system_prompt": "System Prompt",
-        "user_prompt": "User Prompt",
+        "style": "畫家風格",
+        "jackpot": "隨機抽風格（Jackslot）",
+        "provider_status": "供應商狀態",
+        "configured_env": "已由環境變數設定",
+        "missing_key": "缺少金鑰",
+        "session_key": "已設定工作階段金鑰",
+        "key_input": "輸入 API 金鑰（僅存於 session）",
+        "clear_session_key": "清除 session 金鑰",
         "model": "模型",
-        "temperature": "溫度",
-        "max_tokens": "Max Tokens",
-        "step_input": "解析後輸入",
-        "step_output": "模型輸出",
-        "edited_output": "編輯後輸出（交接給下一步）",
-        "view_mode": "檢視模式",
-        "text": "文字",
-        "markdown": "Markdown",
-        "note_input": "原始筆記（文字 / Markdown）",
-        "organize_note": "整理為 Markdown",
-        "keep_prompt": "對筆記套用自訂指令（Keep Prompt）",
-        "apply_prompt": "套用指令",
-        "ai_magics": "AI 魔法",
-        "ai_formatting": "AI 排版（潤飾 Markdown）",
-        "ai_keywords": "AI 關鍵字高亮",
-        "keywords": "關鍵字（以逗號分隔）",
-        "keyword_color": "關鍵字顏色",
-        "apply_keywords": "套用關鍵字高亮",
-        "history": "歷史紀錄",
-        "restore": "還原",
-        "batch_upload": "上傳多個檔案（模擬）",
-        "batch_actions": "批次操作（模擬）",
-        "trim": "裁切",
-        "summarize": "摘要",
-        "build_toc": "建立目錄",
-        "skill_md": "SKILL.md",
-        "agents_yaml": "agents.yaml",
-        "security_note": "隱私：API Key 僅儲存在 Streamlit session 記憶體，不會持久化。",
-        "provider_keys": "各供應商 API Keys",
-        "gemini_key": "Gemini API Key",
-        "openai_key": "OpenAI API Key",
-        "anthropic_key": "Anthropic API Key",
-        "grok_key": "Grok（xAI）API Key",
-        "save_in_session": "儲存到 session",
+        "prompt": "提示詞",
+        "input": "輸入",
+        "output": "輸出",
+        "run": "執行",
+        "approve_next": "核准作為下一步輸入",
+        "edit_output": "編輯輸出",
+        "view": "檢視",
+        "text_view": "文字",
+        "markdown_view": "Markdown",
+        "render_preview": "預覽",
+        "logs": "紀錄",
+        "export_logs": "匯出紀錄",
+        "export_bundle": "匯出工作階段包",
+        "transform_to_md": "轉換為 Markdown",
+        "tools": "工具",
+        "ai_formatting": "AI 格式化",
+        "ai_keywords": "AI 關鍵字",
+        "ai_entities": "AI 實體（20）",
+        "ai_chat": "AI 聊天",
+        "ai_summary": "AI 摘要",
+        "ai_magic_action": "AI 魔法：行動鍛造",
+        "ai_magic_consistency": "AI 魔法：一致性守護",
+        "dir_mode": "目錄來源",
+        "dir_mode_path": "貼上目錄路徑（本機/容器）",
+        "dir_mode_zip": "上傳 zip（HF Spaces 建議）",
+        "scan_dir": "掃描目錄",
+        "download_md": "下載 Markdown",
+        "pdf_ocr": "PDF OCR",
+        "pages": "頁數",
+        "languages": "OCR 語言",
+        "ocr_run": "執行 OCR",
+        "skill_desc": "技能描述",
+        "skill_prompt": "技能提示模板（可選）",
+        "doc_input": "文件輸入",
+        "skill_execute": "執行技能",
+        "skill_composer": "WOW：技能組裝器",
+        "skill_qa": "WOW：技能 QA 測試台",
+        "skill_multipass": "WOW：技能多階段轉換",
+        "space_fs_note": "在 Hugging Face Spaces 上無法存取你本機電腦的路徑；請改用上傳 zip。",
     },
 }
 
 
+# -------------------------
+# Utility / State
+# -------------------------
+
+def now_iso() -> str:
+    return dt.datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+
+def stable_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+def ensure_session_defaults() -> None:
+    ss = st.session_state
+    ss.setdefault("lang", "English")
+    ss.setdefault("theme_mode", "Dark")
+    ss.setdefault("style", "Cyber-Brush (Synthwave Hybrid)")
+    ss.setdefault("jackpot_seed", 0)
+
+    ss.setdefault("session_keys", {})  # provider -> key (session only)
+    ss.setdefault("provider_last_error", {})  # provider -> msg
+    ss.setdefault("logs", [])  # list of dict
+    ss.setdefault("job_queue", 0)
+
+    ss.setdefault("agents_config", None)
+    ss.setdefault("agent_chain", [])  # list of step dicts (runtime overrides)
+    ss.setdefault("agent_input", "")
+    ss.setdefault("agent_outputs", {})  # step_id -> output text
+    ss.setdefault("agent_outputs_view", {})  # step_id -> "text"/"markdown"
+    ss.setdefault("agent_approved_output", "")  # current handoff text
+
+    ss.setdefault("notes_raw", "")
+    ss.setdefault("notes_md", "")
+    ss.setdefault("notes_view", "markdown")  # markdown/text
+    ss.setdefault("notes_chat_history", [])
+
+    ss.setdefault("dir_workspace_root", os.path.abspath("./workspace"))
+    ss.setdefault("dir_scan_root", "")
+    ss.setdefault("dir_scan_md", "")
+    ss.setdefault("dir_scan_excluded", [])
+    ss.setdefault("dir_found_pdfs", [])
+    ss.setdefault("ocr_outputs", {})  # pdf_path -> md
+
+    ss.setdefault("skills", [])  # list of skill dicts
+    ss.setdefault("active_skill_id", None)
+
+    ss.setdefault("settings_grok_base_url", "https://api.x.ai/v1")  # OpenAI-compatible default for Grok
+    ss.setdefault("settings_grok_env_name", ENV_KEYS["grok"])  # allow override to XAI_API_KEY
+    ss.setdefault("settings_anthropic_models", MODEL_CATALOG["anthropic"])
+
 def t(key: str) -> str:
-    lang = st.session_state.get("lang", "en")
-    return I18N.get(lang, I18N["en"]).get(key, key)
+    lang = st.session_state.get("lang", "English")
+    return I18N.get(lang, I18N["English"]).get(key, key)
+
+def log_event(kind: str, message: str, meta: Optional[dict] = None) -> None:
+    meta = meta or {}
+    evt = {
+        "id": str(uuid.uuid4()),
+        "ts": now_iso(),
+        "kind": kind,
+        "message": message,
+        "meta": meta,
+    }
+    st.session_state.logs.insert(0, evt)
+
+def set_provider_error(provider: str, msg: str) -> None:
+    st.session_state.provider_last_error[provider] = msg
+    log_event("error", f"{provider}: {msg}", {"provider": provider})
+
+def clear_provider_error(provider: str) -> None:
+    if provider in st.session_state.provider_last_error:
+        del st.session_state.provider_last_error[provider]
+
+def get_env_key(provider: str) -> Optional[str]:
+    if provider == "grok":
+        env_name = st.session_state.get("settings_grok_env_name", ENV_KEYS["grok"])
+        return os.environ.get(env_name)
+    if provider == "gemini":
+        return os.environ.get(ENV_KEYS["gemini"]) or os.environ.get("GOOGLE_API_KEY")
+    return os.environ.get(ENV_KEYS.get(provider, ""))
+
+def get_effective_key(provider: str) -> Optional[str]:
+    env_key = get_env_key(provider)
+    if env_key:
+        return env_key
+    return st.session_state.session_keys.get(provider)
+
+def provider_status(provider: str) -> Tuple[str, str]:
+    # returns (level, text)
+    key = get_effective_key(provider)
+    last_err = st.session_state.provider_last_error.get(provider)
+    if key and not last_err:
+        return ("ok", t("configured_env") if get_env_key(provider) else t("session_key"))
+    if key and last_err:
+        return ("warn", last_err)
+    return ("bad", t("missing_key"))
+
+def is_hf_spaces() -> bool:
+    return bool(os.environ.get("SPACE_ID") or os.environ.get("HF_SPACE_ID") or os.environ.get("SYSTEM") == "spaces")
 
 
-# =========================
-# Painter Styles (20)
-# =========================
-PAINTER_STYLES = [
-    {
-        "id": "vangogh",
-        "label": "Van Gogh — Impasto Night",
-        "accent": "#FFD166",
-        "accent2": "#06D6A0",
-        "bg": """radial-gradient(1200px 800px at 15% 20%, rgba(255,209,102,0.35), transparent 55%),
-                 radial-gradient(900px 600px at 85% 30%, rgba(6,214,160,0.22), transparent 60%),
-                 radial-gradient(900px 900px at 55% 90%, rgba(17,138,178,0.22), transparent 55%),
-                 linear-gradient(135deg, rgba(10,14,35,0.95), rgba(14,32,70,0.92))""",
-    },
-    {
-        "id": "monet",
-        "label": "Monet — Water Lilies",
-        "accent": "#7BDFF2",
-        "accent2": "#B2F7EF",
-        "bg": """radial-gradient(1000px 800px at 20% 30%, rgba(123,223,242,0.35), transparent 60%),
-                 radial-gradient(900px 700px at 80% 35%, rgba(178,247,239,0.28), transparent 60%),
-                 radial-gradient(900px 700px at 40% 80%, rgba(239,255,245,0.18), transparent 55%),
-                 linear-gradient(135deg, rgba(8,20,18,0.92), rgba(12,30,36,0.90))""",
-    },
-    {
-        "id": "picasso",
-        "label": "Picasso — Cubist Studio",
-        "accent": "#F94144",
-        "accent2": "#F9C74F",
-        "bg": """linear-gradient(120deg, rgba(249,65,68,0.22), transparent 55%),
-                 linear-gradient(240deg, rgba(249,199,79,0.22), transparent 55%),
-                 radial-gradient(900px 600px at 55% 45%, rgba(144,190,109,0.18), transparent 60%),
-                 linear-gradient(135deg, rgba(10,10,12,0.94), rgba(22,22,28,0.92))""",
-    },
-    {
-        "id": "mondrian",
-        "label": "Mondrian — De Stijl Grid",
-        "accent": "#2D6CDF",
-        "accent2": "#F3D34A",
-        "bg": """linear-gradient(90deg, rgba(255,255,255,0.06) 0 6%, transparent 6% 30%, rgba(255,255,255,0.05) 30% 31%, transparent 31% 55%, rgba(255,255,255,0.05) 55% 56%, transparent 56% 100%),
-                 linear-gradient(180deg, rgba(255,255,255,0.06) 0 10%, transparent 10% 42%, rgba(255,255,255,0.05) 42% 43%, transparent 43% 73%, rgba(255,255,255,0.05) 73% 74%, transparent 74% 100%),
-                 radial-gradient(900px 600px at 20% 20%, rgba(45,108,223,0.22), transparent 65%),
-                 radial-gradient(900px 600px at 80% 70%, rgba(243,211,74,0.20), transparent 65%),
-                 linear-gradient(135deg, rgba(8,10,14,0.95), rgba(12,16,22,0.93))""",
-    },
-    {
-        "id": "rothko",
-        "label": "Rothko — Color Field",
-        "accent": "#E07A5F",
-        "accent2": "#3D405B",
-        "bg": """radial-gradient(1000px 700px at 50% 25%, rgba(224,122,95,0.32), transparent 62%),
-                 radial-gradient(1000px 700px at 50% 75%, rgba(61,64,91,0.26), transparent 62%),
-                 linear-gradient(135deg, rgba(10,8,8,0.96), rgba(18,10,12,0.92))""",
-    },
-    {
-        "id": "hokusai",
-        "label": "Hokusai — Great Wave",
-        "accent": "#3A86FF",
-        "accent2": "#FFBE0B",
-        "bg": """radial-gradient(1000px 700px at 25% 40%, rgba(58,134,255,0.35), transparent 60%),
-                 radial-gradient(900px 700px at 80% 70%, rgba(255,190,11,0.20), transparent 62%),
-                 linear-gradient(135deg, rgba(6,10,24,0.96), rgba(7,18,40,0.92))""",
-    },
-    {
-        "id": "kahlo",
-        "label": "Frida Kahlo — Botanical Surreal",
-        "accent": "#43AA8B",
-        "accent2": "#F94144",
-        "bg": """radial-gradient(900px 700px at 30% 35%, rgba(67,170,139,0.30), transparent 60%),
-                 radial-gradient(900px 700px at 75% 60%, rgba(249,65,68,0.22), transparent 62%),
-                 radial-gradient(1000px 800px at 55% 90%, rgba(249,199,79,0.16), transparent 65%),
-                 linear-gradient(135deg, rgba(9,14,10,0.96), rgba(16,18,12,0.92))""",
-    },
-    {
-        "id": "dali",
-        "label": "Dalí — Dream Melt",
-        "accent": "#F8961E",
-        "accent2": "#577590",
-        "bg": """radial-gradient(1100px 800px at 20% 25%, rgba(248,150,30,0.30), transparent 62%),
-                 radial-gradient(1000px 700px at 85% 50%, rgba(87,117,144,0.24), transparent 62%),
-                 linear-gradient(135deg, rgba(12,10,8,0.96), rgba(18,16,14,0.92))""",
-    },
-    {
-        "id": "pollock",
-        "label": "Pollock — Drip Energy",
-        "accent": "#00F5D4",
-        "accent2": "#F15BB5",
-        "bg": """repeating-radial-gradient(circle at 20% 30%, rgba(241,91,181,0.12) 0 8px, transparent 8px 18px),
-                 repeating-radial-gradient(circle at 75% 60%, rgba(0,245,212,0.12) 0 9px, transparent 9px 19px),
-                 radial-gradient(900px 700px at 50% 50%, rgba(254,228,64,0.10), transparent 65%),
-                 linear-gradient(135deg, rgba(8,8,10,0.96), rgba(14,14,18,0.92))""",
-    },
-    {
-        "id": "klimt",
-        "label": "Klimt — Gilded Mosaic",
-        "accent": "#D4AF37",
-        "accent2": "#8E44AD",
-        "bg": """repeating-linear-gradient(45deg, rgba(212,175,55,0.12) 0 8px, transparent 8px 20px),
-                 radial-gradient(1100px 800px at 30% 25%, rgba(212,175,55,0.28), transparent 62%),
-                 radial-gradient(1000px 700px at 80% 70%, rgba(142,68,173,0.18), transparent 62%),
-                 linear-gradient(135deg, rgba(10,8,6,0.96), rgba(18,12,10,0.92))""",
-    },
-    {"id": "turner", "label": "Turner — Luminous Storm", "accent": "#F9C74F", "accent2": "#90BE6D",
-     "bg": """radial-gradient(1100px 800px at 35% 30%, rgba(249,199,79,0.32), transparent 62%),
-              radial-gradient(1000px 700px at 75% 55%, rgba(144,190,109,0.20), transparent 64%),
-              linear-gradient(135deg, rgba(8,10,18,0.96), rgba(14,20,30,0.92))"""},
-    {"id": "matisse", "label": "Matisse — Cutout Joy", "accent": "#FF4D6D", "accent2": "#4D96FF",
-     "bg": """linear-gradient(120deg, rgba(255,77,109,0.18), transparent 55%),
-              linear-gradient(240deg, rgba(77,150,255,0.18), transparent 55%),
-              radial-gradient(900px 700px at 50% 60%, rgba(255,209,102,0.14), transparent 60%),
-              linear-gradient(135deg, rgba(10,10,12,0.95), rgba(18,18,22,0.92))"""},
-    {"id": "cezanne", "label": "Cézanne — Structured Nature", "accent": "#52B788", "accent2": "#F4A261",
-     "bg": """radial-gradient(1100px 800px at 25% 35%, rgba(82,183,136,0.26), transparent 62%),
-              radial-gradient(1000px 700px at 80% 65%, rgba(244,162,97,0.22), transparent 62%),
-              linear-gradient(135deg, rgba(8,12,10,0.96), rgba(14,18,14,0.92))"""},
-    {"id": "vermeer", "label": "Vermeer — Quiet Light", "accent": "#A8DADC", "accent2": "#457B9D",
-     "bg": """radial-gradient(1100px 800px at 20% 30%, rgba(168,218,220,0.26), transparent 62%),
-              radial-gradient(1000px 700px at 70% 50%, rgba(69,123,157,0.20), transparent 62%),
-              linear-gradient(135deg, rgba(8,10,14,0.96), rgba(12,16,22,0.92))"""},
-    {"id": "caravaggio", "label": "Caravaggio — Chiaroscuro", "accent": "#E63946", "accent2": "#F1FAEE",
-     "bg": """radial-gradient(900px 600px at 30% 35%, rgba(230,57,70,0.22), transparent 62%),
-              radial-gradient(1100px 800px at 65% 55%, rgba(241,250,238,0.10), transparent 66%),
-              linear-gradient(135deg, rgba(6,6,7,0.98), rgba(18,10,10,0.92))"""},
-    {"id": "warhol", "label": "Warhol — Pop Neon", "accent": "#00BBF9", "accent2": "#FEE440",
-     "bg": """linear-gradient(120deg, rgba(0,187,249,0.18), transparent 55%),
-              linear-gradient(240deg, rgba(254,228,64,0.18), transparent 55%),
-              radial-gradient(900px 700px at 50% 50%, rgba(247,37,133,0.14), transparent 62%),
-              linear-gradient(135deg, rgba(8,8,12,0.96), rgba(14,14,20,0.92))"""},
-    {"id": "magritte", "label": "Magritte — Crisp Surreal", "accent": "#48CAE4", "accent2": "#FFB703",
-     "bg": """radial-gradient(1100px 800px at 25% 30%, rgba(72,202,228,0.26), transparent 62%),
-              radial-gradient(900px 700px at 80% 60%, rgba(255,183,3,0.20), transparent 62%),
-              linear-gradient(135deg, rgba(6,10,18,0.96), rgba(12,18,28,0.92))"""},
-    {"id": "seurat", "label": "Seurat — Pointillist Calm", "accent": "#06D6A0", "accent2": "#118AB2",
-     "bg": """repeating-radial-gradient(circle at 25% 35%, rgba(6,214,160,0.10) 0 3px, transparent 3px 11px),
-              repeating-radial-gradient(circle at 75% 60%, rgba(17,138,178,0.10) 0 3px, transparent 3px 11px),
-              linear-gradient(135deg, rgba(8,10,12,0.96), rgba(14,18,20,0.92))"""},
-    {"id": "gauguin", "label": "Gauguin — Tropical Flat Color", "accent": "#F3722C", "accent2": "#43AA8B",
-     "bg": """radial-gradient(1100px 800px at 20% 35%, rgba(243,114,44,0.26), transparent 62%),
-              radial-gradient(1000px 700px at 80% 65%, rgba(67,170,139,0.22), transparent 62%),
-              linear-gradient(135deg, rgba(10,10,12,0.96), rgba(18,16,14,0.92))"""},
-    {"id": "chagall", "label": "Chagall — Floating Fables", "accent": "#9B5DE5", "accent2": "#00BBF9",
-     "bg": """radial-gradient(1000px 800px at 30% 30%, rgba(155,93,229,0.26), transparent 62%),
-              radial-gradient(1000px 700px at 75% 60%, rgba(0,187,249,0.20), transparent 62%),
-              radial-gradient(900px 700px at 55% 85%, rgba(254,228,64,0.14), transparent 65%),
-              linear-gradient(135deg, rgba(8,8,14,0.96), rgba(14,12,22,0.92))"""},
-]
+# -------------------------
+# WOW UI Styling
+# -------------------------
 
+def inject_css() -> None:
+    style = st.session_state.get("style", "Cyber-Brush (Synthwave Hybrid)")
+    theme_mode = st.session_state.get("theme_mode", "Dark")
+    tokens = STYLE_TOKENS.get(style, STYLE_TOKENS["Cyber-Brush (Synthwave Hybrid)"])
 
-def get_style(style_id: str) -> Dict[str, Any]:
-    for s in PAINTER_STYLES:
-        if s["id"] == style_id:
-            return s
-    return PAINTER_STYLES[0]
+    accent = tokens["accent"]
+    accent2 = tokens["accent2"]
+    bg = tokens["bg"]
+    panel = tokens["panel"]
 
-
-def inject_css(theme_mode: str, painter_id: str) -> None:
-    s = get_style(painter_id)
-    if theme_mode.lower() == "light":
-        base_bg = "rgba(248, 250, 252, 0.85)"
-        fg = "#0b1220"
-        card = "rgba(255,255,255,0.60)"
-        border = "rgba(2, 6, 23, 0.12)"
-        muted = "rgba(2, 6, 23, 0.60)"
-        shadow = "0 10px 30px rgba(2, 6, 23, 0.10)"
-    else:
-        base_bg = "rgba(2, 6, 23, 0.70)"
-        fg = "#E8EEF9"
-        card = "rgba(255,255,255,0.06)"
-        border = "rgba(255,255,255,0.12)"
-        muted = "rgba(232, 238, 249, 0.70)"
-        shadow = "0 12px 35px rgba(0,0,0,0.35)"
+    # Streamlit theme is limited; we use CSS to simulate a tokenized look.
+    # Keep CSS conservative to avoid breaking Streamlit internals.
+    base_bg = "#FAFAFB" if theme_mode == "Light" else bg
+    base_panel = "#FFFFFF" if theme_mode == "Light" else panel
+    base_text = "#111318" if theme_mode == "Light" else "#E9ECF2"
+    muted = "#586174" if theme_mode == "Light" else "#A8B0C0"
 
     css = f"""
     <style>
       :root {{
-        --wow-fg: {fg};
+        --wow-accent: {accent};
+        --wow-accent2: {accent2};
+        --wow-bg: {base_bg};
+        --wow-panel: {base_panel};
+        --wow-text: {base_text};
         --wow-muted: {muted};
-        --wow-card: {card};
-        --wow-border: {border};
-        --wow-accent: {s['accent']};
-        --wow-accent2: {s['accent2']};
-        --wow-shadow: {shadow};
+        --wow-border: rgba(120, 130, 160, 0.25);
       }}
 
-      .stApp {{ color: var(--wow-fg); }}
-
-      .wow-bg {{
-        position: fixed;
-        z-index: 0;
-        inset: 0;
-        background: {s['bg']};
-        filter: saturate(1.10) contrast(1.05);
-      }}
-      .wow-base {{
-        position: fixed;
-        z-index: 0;
-        inset: 0;
-        background: {base_bg};
-        backdrop-filter: blur(10px);
+      .stApp {{
+        background: radial-gradient(1200px 600px at 20% 0%, rgba(124,77,255,0.14), transparent 60%),
+                    radial-gradient(900px 500px at 90% 10%, rgba(0,229,255,0.10), transparent 50%),
+                    var(--wow-bg);
+        color: var(--wow-text);
       }}
 
-      section.main > div {{ position: relative; z-index: 1; }}
-      [data-testid="stSidebar"] > div {{ position: relative; z-index: 2; }}
+      .block-container {{
+        padding-top: 1.2rem;
+        padding-bottom: 2.2rem;
+      }}
 
-      .wow-card {{
-        background: var(--wow-card);
+      /* Panels */
+      div[data-testid="stVerticalBlockBorderWrapper"] > div {{
         border: 1px solid var(--wow-border);
-        border-radius: 16px;
-        padding: 16px;
-        box-shadow: var(--wow-shadow);
-        backdrop-filter: blur(10px);
+        background: color-mix(in srgb, var(--wow-panel) 92%, transparent);
+        border-radius: 14px;
       }}
 
-      .wow-badge {{
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        padding: 6px 10px;
+      /* Headers */
+      h1, h2, h3 {{
+        letter-spacing: 0.2px;
+      }}
+
+      /* Links */
+      a {{
+        color: var(--wow-accent2) !important;
+      }}
+
+      /* Buttons accent */
+      .stButton > button {{
+        border-radius: 12px;
+        border: 1px solid var(--wow-border);
+      }}
+      .stButton > button:has(span:contains("Run")) {{
+        border-color: color-mix(in srgb, var(--wow-accent) 55%, var(--wow-border));
+      }}
+
+      /* Code blocks */
+      pre {{
+        border-radius: 12px;
+        border: 1px solid var(--wow-border);
+      }}
+
+      /* Metrics */
+      div[data-testid="stMetric"] {{
+        border: 1px solid var(--wow-border);
+        border-radius: 14px;
+        padding: 10px 12px;
+        background: color-mix(in srgb, var(--wow-panel) 96%, transparent);
+      }}
+
+      /* Small chips */
+      .wow-chip {{
+        display: inline-block;
+        padding: 3px 10px;
         border-radius: 999px;
         border: 1px solid var(--wow-border);
-        background: rgba(255,255,255,0.04);
         font-size: 12px;
+        color: var(--wow-muted);
+        margin-right: 6px;
       }}
+      .wow-ok {{ color: #14B8A6; border-color: rgba(20,184,166,0.35); }}
+      .wow-warn {{ color: #F59E0B; border-color: rgba(245,158,11,0.35); }}
+      .wow-bad {{ color: #EF4444; border-color: rgba(239,68,68,0.35); }}
 
-      .wow-dot {{
-        width: 10px; height: 10px; border-radius: 999px;
-        background: var(--wow-muted);
-        box-shadow: 0 0 0 3px rgba(255,255,255,0.04);
+      /* Editor labels */
+      label, .stMarkdown, .stTextArea, .stSelectbox {{
+        color: var(--wow-text);
       }}
-      .wow-dot.running {{ background: var(--wow-accent); }}
-      .wow-dot.complete {{ background: var(--wow-accent2); }}
-      .wow-dot.error {{ background: #EF4444; }}
-
-      .wow-hr {{ height: 1px; background: var(--wow-border); margin: 10px 0; }}
-
-      .stButton button {{
-        border-radius: 12px !important;
-        border: 1px solid var(--wow-border) !important;
-        background: rgba(255,255,255,0.06) !important;
-        color: var(--wow-fg) !important;
-      }}
-      .stButton button:hover {{
-        border-color: rgba(255,255,255,0.22) !important;
-        transform: translateY(-1px);
-      }}
-
-      input, textarea {{ border-radius: 12px !important; }}
-      a {{ color: var(--wow-accent); }}
     </style>
-
-    <div class="wow-bg"></div>
-    <div class="wow-base"></div>
     """
     st.markdown(css, unsafe_allow_html=True)
 
 
-# =========================
-# Data Models
-# =========================
-@dataclass
-class Usage:
-    input_tokens: int = 0
-    output_tokens: int = 0
+# -------------------------
+# Agents YAML
+# -------------------------
 
-
-# =========================
-# Session State Init + Key Migration
-# =========================
-def ensure_api_keys_dict() -> Dict[str, str]:
-    """
-    Ensure we have a safe dict at st.session_state['api_keys'].
-    Also migrate legacy st.session_state['keys'] if present.
-    """
-    # migrate legacy
-    legacy = st.session_state.get("keys", None)
-    if isinstance(legacy, dict) and "api_keys" not in st.session_state:
-        st.session_state["api_keys"] = legacy
-
-    # normalize
-    api_keys = st.session_state.get("api_keys", None)
-    if not isinstance(api_keys, dict):
-        st.session_state["api_keys"] = {"gemini": "", "openai": "", "anthropic": "", "grok": ""}
-
-    # ensure providers exist
-    for p in ["gemini", "openai", "anthropic", "grok"]:
-        if p not in st.session_state["api_keys"]:
-            st.session_state["api_keys"][p] = ""
-
-    return st.session_state["api_keys"]
-
-
-def init_state() -> None:
-    if "lang" not in st.session_state:
-        st.session_state["lang"] = "en"
-    if "theme_mode" not in st.session_state:
-        st.session_state["theme_mode"] = "Dark"
-    if "painter" not in st.session_state:
-        st.session_state["painter"] = PAINTER_STYLES[0]["id"]
-    if "active_tab" not in st.session_state:
-        st.session_state["active_tab"] = "workspace"
-
-    ensure_api_keys_dict()
-
-    if "doc_text" not in st.session_state:
-        st.session_state["doc_text"] = ""
-    if "coral_md" not in st.session_state:
-        st.session_state["coral_md"] = ""
-
-    if "chain_steps" not in st.session_state:
-        st.session_state["chain_steps"] = []
-
-    if "note_input" not in st.session_state:
-        st.session_state["note_input"] = ""
-    if "note_md" not in st.session_state:
-        st.session_state["note_md"] = ""
-    if "note_history" not in st.session_state:
-        st.session_state["note_history"] = []
-
-    if "batch_files" not in st.session_state:
-        st.session_state["batch_files"] = []
-    if "batch_toc" not in st.session_state:
-        st.session_state["batch_toc"] = ""
-
-
-init_state()
-inject_css(st.session_state["theme_mode"], st.session_state["painter"])
-
-
-# =========================
-# Helpers: Load agents.yaml & SKILL.md
-# =========================
-def load_agents_yaml(path: str = "agents.yaml") -> List[Dict[str, Any]]:
-    if not os.path.exists(path):
-        return []
-    with open(path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-
-    if isinstance(data, dict) and "agents" in data:
-        agents = data["agents"] or []
-    elif isinstance(data, list):
-        agents = data
-    else:
-        agents = []
-
-    steps = []
-    for a in agents:
-        steps.append({
-            "id": str(uuid.uuid4()),
-            "name": a.get("name", "Agent"),
-            "description": a.get("description", ""),
-            "system_prompt": a.get("systemPrompt", a.get("system_prompt", "")),
-            "user_prompt": a.get("userPrompt", a.get("user_prompt", "")),
-            "model": a.get("model", "gemini-2.5-flash"),
-            "temperature": float(a.get("temperature", 0.2)),
-            "max_tokens": int(a.get("maxTokens", a.get("max_tokens", DEFAULT_MAX_TOKENS))),
-            "input_override": a.get("input", ""),
-            "output": "",
-            "edited_output": "",
-            "status": "idle",
-            "usage": {"inputTokens": 0, "outputTokens": 0},
-            "latency_s": 0.0,
-            "error": "",
-        })
-    return steps
-
-
-def ensure_chain_loaded() -> None:
-    if st.session_state.get("chain_steps"):
-        return
-    steps = load_agents_yaml("agents.yaml")
-    if not steps:
-        steps = [{
-            "id": str(uuid.uuid4()),
-            "name": "CoralFormatter",
-            "description": "Restructure raw text into clean Markdown.",
-            "system_prompt": "You are an expert technical editor. Output clean, organized Markdown.",
-            "user_prompt": "Format the input into structured Markdown with headings, bullets, and short sections.",
-            "model": "gemini-2.5-flash",
-            "temperature": 0.2,
-            "max_tokens": DEFAULT_MAX_TOKENS,
-            "input_override": "",
-            "output": "",
-            "edited_output": "",
-            "status": "idle",
-            "usage": {"inputTokens": 0, "outputTokens": 0},
-            "latency_s": 0.0,
-            "error": "",
-        }]
-    st.session_state["chain_steps"] = steps
-
-
-def read_text_file(path: str) -> str:
-    if not os.path.exists(path):
-        return ""
-    with open(path, "r", encoding="utf-8") as f:
-        return f.read()
-
-
-ensure_chain_loaded()
-
-
-# =========================
-# Provider Key Resolution (env first, else session)
-# =========================
-def env_key(provider: str) -> str:
-    mapping = {
-        "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-        "openai": ["OPENAI_API_KEY"],
-        "anthropic": ["ANTHROPIC_API_KEY"],
-        "grok": ["XAI_API_KEY", "GROK_API_KEY"],
+def default_agents_config() -> dict:
+    return {
+        "version": "2.0.0",
+        "agents": [
+            {
+                "id": "ingest",
+                "name": "Ingest & Normalize",
+                "description": "Normalize input into clean markdown with headings and bullet points.",
+                "default_model": "gpt-4o-mini",
+                "prompt": (
+                    "You are a precise technical editor.\n"
+                    "Normalize the following content into clean Markdown.\n"
+                    "Rules:\n"
+                    "- Preserve meaning, do not invent facts.\n"
+                    "- Use headings, bullet points, and tables when helpful.\n"
+                    "- Keep it concise.\n\n"
+                    "CONTENT:\n{{input}}\n"
+                ),
+                "output_type": "markdown",
+            },
+            {
+                "id": "extract",
+                "name": "Extract Key Entities",
+                "description": "Extract top entities with context.",
+                "default_model": "gemini-2.5-flash",
+                "prompt": (
+                    "From the content below, extract 20 entities.\n"
+                    "Return a Markdown table with columns: Entity | Type | Context snippet | Why it matters | Follow-up question.\n"
+                    "CONTENT:\n{{input}}\n"
+                ),
+                "output_type": "markdown",
+            },
+            {
+                "id": "summary",
+                "name": "Executive Summary",
+                "description": "Produce an executive summary and action items.",
+                "default_model": "claude-3-5-haiku-latest",
+                "prompt": (
+                    "Write an executive summary in Markdown.\n"
+                    "Include sections:\n"
+                    "1) TL;DR\n2) Key Points\n3) Action Items\n4) Risks & Unknowns\n\n"
+                    "CONTENT:\n{{input}}\n"
+                ),
+                "output_type": "markdown",
+            },
+        ],
     }
-    for k in mapping.get(provider, []):
-        v = os.getenv(k, "")
-        if v:
-            return v
-    return ""
 
+def load_agents_yaml(path: str = "agents.yaml") -> dict:
+    if yaml is None:
+        cfg = default_agents_config()
+        log_event("warn", "pyyaml not installed; using default agents config.", {"path": path})
+        return cfg
 
-def get_api_key(provider: str) -> str:
-    e = env_key(provider)
-    if e:
-        return e
-    api_keys = ensure_api_keys_dict()
-    return (api_keys.get(provider) or "").strip()
+    if not os.path.exists(path):
+        cfg = default_agents_config()
+        log_event("info", "agents.yaml not found; using default agents config.", {"path": path})
+        return cfg
 
-
-# =========================
-# LLM Calls (HTTP)
-# =========================
-def call_gemini(api_key: str, model: str, system_prompt: str, prompt: str,
-               temperature: float, max_tokens: int) -> Tuple[str, Usage]:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    payload = {
-        "contents": [{
-            "role": "user",
-            "parts": [{"text": f"SYSTEM:\n{system_prompt}\n\nUSER:\n{prompt}"}]
-        }],
-        "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens}
-    }
-    r = requests.post(url, json=payload, timeout=180)
-    if r.status_code != 200:
-        raise RuntimeError(f"Gemini API error {r.status_code}: {r.text[:2000]}")
-    data = r.json()
     try:
-        text = data["candidates"][0]["content"]["parts"][0]["text"]
-    except Exception:
-        text = json.dumps(data, ensure_ascii=False)[:4000]
-    usage = Usage()
-    um = data.get("usageMetadata") or {}
-    usage.input_tokens = int(um.get("promptTokenCount") or 0)
-    usage.output_tokens = int(um.get("candidatesTokenCount") or 0)
-    return text, usage
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        if "agents" not in cfg:
+            raise ValueError("agents.yaml missing 'agents' key")
+        log_event("info", "Loaded agents.yaml", {"path": path, "agent_count": len(cfg.get("agents", []))})
+        return cfg
+    except Exception as e:
+        cfg = default_agents_config()
+        set_provider_error("system", f"Failed to load agents.yaml; using defaults. Error: {e}")
+        return cfg
 
 
-def call_openai(api_key: str, model: str, system_prompt: str, prompt: str,
-                temperature: float, max_tokens: int) -> Tuple[str, Usage]:
-    url = "https://api.openai.com/v1/chat/completions"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    payload = {
-        "model": model,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt},
-        ],
-    }
-    r = requests.post(url, headers=headers, json=payload, timeout=180)
-    if r.status_code != 200:
-        raise RuntimeError(f"OpenAI API error {r.status_code}: {r.text[:2000]}")
-    data = r.json()
-    text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
-    usage = Usage()
-    u = data.get("usage") or {}
-    usage.input_tokens = int(u.get("prompt_tokens") or 0)
-    usage.output_tokens = int(u.get("completion_tokens") or 0)
-    return text, usage
+# -------------------------
+# LLM Calls (Unified)
+# -------------------------
 
+@dataclass
+class LLMResult:
+    text: str
+    meta: dict
 
-def call_anthropic(api_key: str, model: str, system_prompt: str, prompt: str,
-                   temperature: float, max_tokens: int) -> Tuple[str, Usage]:
-    url = "https://api.anthropic.com/v1/messages"
-    headers = {
-        "x-api-key": api_key,
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-    }
-    payload = {
-        "model": model,
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "system": system_prompt,
-        "messages": [{"role": "user", "content": prompt}],
-    }
-    r = requests.post(url, headers=headers, json=payload, timeout=180)
-    if r.status_code != 200:
-        raise RuntimeError(f"Anthropic API error {r.status_code}: {r.text[:2000]}")
-    data = r.json()
-    parts = data.get("content") or []
-    text = "".join([p.get("text", "") for p in parts if isinstance(p, dict)]) if isinstance(parts, list) else ""
-    usage = Usage()
-    u = data.get("usage") or {}
-    usage.input_tokens = int(u.get("input_tokens") or 0)
-    usage.output_tokens = int(u.get("output_tokens") or 0)
-    return text, usage
+def infer_provider(model: str) -> str:
+    return MODEL_PROVIDER_HINTS.get(model, "openai")
 
+def render_prompt(template: str, input_text: str) -> str:
+    return template.replace("{{input}}", input_text)
 
-def call_grok(api_key: str, model: str, system_prompt: str, prompt: str,
-              temperature: float, max_tokens: int) -> Tuple[str, Usage]:
-    url = "https://api.x.ai/v1/chat/completions"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    payload = {
-        "model": model,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt},
-        ],
-    }
-    r = requests.post(url, headers=headers, json=payload, timeout=180)
-    if r.status_code != 200:
-        raise RuntimeError(f"Grok (xAI) API error {r.status_code}: {r.text[:2000]}")
-    data = r.json()
-    text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
-    usage = Usage()
-    u = data.get("usage") or {}
-    usage.input_tokens = int(u.get("prompt_tokens") or 0)
-    usage.output_tokens = int(u.get("completion_tokens") or 0)
-    return text, usage
-
-
-def detect_provider(model: str) -> str:
-    m = model.lower()
-    if m.startswith("gemini"):
-        return "gemini"
-    if m.startswith("gpt-"):
-        return "openai"
-    if m.startswith("claude"):
-        return "anthropic"
-    if m.startswith("grok"):
-        return "grok"
-    return "gemini"
-
-
-def call_llm(model: str, system_prompt: str, prompt: str,
-             temperature: float, max_tokens: int) -> Tuple[str, Usage]:
-    provider = detect_provider(model)
-    key = get_api_key(provider)
-    if not key:
-        raise RuntimeError(f"Missing API key for provider: {provider} (model={model})")
-
-    if provider == "gemini":
-        return call_gemini(key, model, system_prompt, prompt, temperature, max_tokens)
-    if provider == "openai":
-        return call_openai(key, model, system_prompt, prompt, temperature, max_tokens)
-    if provider == "anthropic":
-        return call_anthropic(key, model, system_prompt, prompt, temperature, max_tokens)
-    if provider == "grok":
-        return call_grok(key, model, system_prompt, prompt, temperature, max_tokens)
-    raise RuntimeError(f"Unknown provider for model: {model}")
-
-
-# =========================
-# UI Helpers
-# =========================
-def wow_badge(label: str, status: str) -> None:
-    status = (status or "idle").lower()
-    dot_class = "wow-dot"
-    if status == "running":
-        dot_class += " running"
-    elif status == "complete":
-        dot_class += " complete"
-    elif status == "error":
-        dot_class += " error"
-    html = f"""
-      <div class="wow-badge">
-        <span class="{dot_class}"></span>
-        <span>{label}</span>
-      </div>
+def llm_call(provider: str, model: str, prompt: str, temperature: float = 0.2) -> LLMResult:
     """
-    st.markdown(html, unsafe_allow_html=True)
+    Provider adapters:
+    - openai: OpenAI SDK if available
+    - gemini: google-genai SDK if available
+    - anthropic: anthropic SDK if available
+    - grok: OpenAI-compatible endpoint via requests (default)
+    """
+    clear_provider_error(provider)
 
-
-def divider():
-    st.markdown('<div class="wow-hr"></div>', unsafe_allow_html=True)
-
-
-def card_open(title: str, subtitle: str = ""):
-    st.markdown(f"""
-    <div class="wow-card">
-      <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px;">
-        <div>
-          <div style="font-weight:700; font-size:16px;">{title}</div>
-          <div style="color: var(--wow-muted); font-size:12px;">{subtitle}</div>
-        </div>
-      </div>
-    """, unsafe_allow_html=True)
-
-
-def card_close():
-    st.markdown("</div>", unsafe_allow_html=True)
-
-
-def render_markdown_preview(md_text: str) -> None:
-    st.markdown(md_text or "", unsafe_allow_html=True)
-
-
-# =========================
-# Agent Chain Logic
-# =========================
-def resolved_step_input(step_idx: int) -> str:
-    steps = st.session_state["chain_steps"]
-    cur = steps[step_idx]
-    if cur.get("input_override"):
-        return cur["input_override"]
-    if step_idx == 0:
-        return (st.session_state.get("coral_md") or st.session_state.get("doc_text") or "").strip()
-    prev = steps[step_idx - 1]
-    return (prev.get("edited_output") or prev.get("output") or "").strip()
-
-
-def run_step(step_idx: int) -> None:
-    steps = st.session_state["chain_steps"]
-    step = steps[step_idx]
-    step["status"] = "running"
-    step["error"] = ""
-    st.session_state["chain_steps"] = steps
-
-    inp = resolved_step_input(step_idx)
-    composed = f"INPUT:\n{inp}\n\nUSER INSTRUCTION:\n{step.get('user_prompt','')}".strip()
+    key = get_effective_key(provider)
+    if not key:
+        raise RuntimeError(f"{provider} API key not configured")
 
     t0 = time.time()
-    try:
-        text, usage = call_llm(
-            model=step.get("model", "gemini-2.5-flash"),
-            system_prompt=step.get("system_prompt", ""),
-            prompt=composed,
-            temperature=float(step.get("temperature", 0.2)),
-            max_tokens=int(step.get("max_tokens", DEFAULT_MAX_TOKENS)),
+
+    if provider == "openai":
+        if OpenAI is None:
+            raise RuntimeError("OpenAI SDK not installed (pip install openai)")
+        client = OpenAI(api_key=key)
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": "You are a helpful assistant that outputs exactly what the user requested."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=temperature,
         )
-        latency = time.time() - t0
-        step["output"] = text
-        if not step.get("edited_output"):
-            step["edited_output"] = text
-        step["usage"] = {"inputTokens": usage.input_tokens, "outputTokens": usage.output_tokens}
-        step["latency_s"] = latency
-        step["status"] = "complete"
-    except Exception as e:
-        step["status"] = "error"
-        step["error"] = str(e)
-        step["latency_s"] = time.time() - t0
+        text = resp.choices[0].message.content or ""
+        meta = {
+            "provider": provider,
+            "model": model,
+            "latency_s": round(time.time() - t0, 3),
+            "usage": getattr(resp, "usage", None).model_dump() if getattr(resp, "usage", None) else None,
+        }
+        return LLMResult(text=text, meta=meta)
 
-    st.session_state["chain_steps"] = steps
+    if provider == "gemini":
+        if genai is None:
+            raise RuntimeError("google-genai SDK not installed (pip install google-genai)")
+        client = genai.Client(api_key=key)
+        resp = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config={"temperature": temperature},
+        )
+        text = getattr(resp, "text", "") or ""
+        meta = {
+            "provider": provider,
+            "model": model,
+            "latency_s": round(time.time() - t0, 3),
+        }
+        return LLMResult(text=text, meta=meta)
+
+    if provider == "anthropic":
+        if anthropic is None:
+            raise RuntimeError("anthropic SDK not installed (pip install anthropic)")
+        client = anthropic.Anthropic(api_key=key)
+        msg = client.messages.create(
+            model=model,
+            max_tokens=2000,
+            temperature=temperature,
+            system="You are a helpful assistant that outputs exactly what the user requested.",
+            messages=[{"role": "user", "content": prompt}],
+        )
+        # anthropic content is list of blocks
+        text = ""
+        try:
+            text = "".join([blk.text for blk in msg.content if hasattr(blk, "text")])
+        except Exception:
+            text = str(msg.content)
+        meta = {"provider": provider, "model": model, "latency_s": round(time.time() - t0, 3)}
+        return LLMResult(text=text, meta=meta)
+
+    if provider == "grok":
+        # Default: OpenAI-compatible chat endpoint
+        base_url = st.session_state.get("settings_grok_base_url", "https://api.x.ai/v1").rstrip("/")
+        url = f"{base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": "You are a helpful assistant that outputs exactly what the user requested."},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": temperature,
+        }
+        r = requests.post(url, headers=headers, data=json.dumps(payload), timeout=90)
+        if r.status_code >= 400:
+            raise RuntimeError(f"Grok HTTP {r.status_code}: {r.text[:3000]}")
+        data = r.json()
+        text = data["choices"][0]["message"]["content"]
+        meta = {
+            "provider": provider,
+            "model": model,
+            "latency_s": round(time.time() - t0, 3),
+            "usage": data.get("usage"),
+            "base_url": base_url,
+        }
+        return LLMResult(text=text, meta=meta)
+
+    raise RuntimeError(f"Unsupported provider: {provider}")
 
 
-def run_all_steps() -> None:
-    for i in range(len(st.session_state["chain_steps"])):
-        run_step(i)
+# -------------------------
+# Markdown / Note Utilities
+# -------------------------
 
+def highlight_keywords_markdown(md: str, keyword_groups: List[Tuple[str, str]]) -> str:
+    """
+    keyword_groups: [(keywords_csv, color_hex), ...]
+    Simple HTML mark approach for Streamlit rendering.
+    """
+    out = md
+    for kws_csv, color in keyword_groups:
+        kws = [k.strip() for k in re.split(r"[,\n]+", kws_csv) if k.strip()]
+        for kw in sorted(kws, key=len, reverse=True):
+            # Whole-word-ish boundary; safe for CJK as well (will match substring)
+            pattern = re.compile(re.escape(kw), re.IGNORECASE)
+            out = pattern.sub(lambda m: f"<span style='background:{color}; padding:1px 4px; border-radius:6px;'>{m.group(0)}</span>", out)
+    return out
 
-def reset_chain_outputs() -> None:
-    for s in st.session_state["chain_steps"]:
-        s["output"] = ""
-        s["edited_output"] = ""
-        s["status"] = "idle"
-        s["usage"] = {"inputTokens": 0, "outputTokens": 0}
-        s["latency_s"] = 0.0
-        s["error"] = ""
-    st.session_state["chain_steps"] = st.session_state["chain_steps"]
-
-
-# =========================
-# Notes Logic
-# =========================
-def push_note_history(label: str) -> None:
-    st.session_state["note_history"].insert(0, {
-        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "label": label,
-        "note_input": st.session_state.get("note_input", ""),
-        "note_md": st.session_state.get("note_md", ""),
-    })
-    st.session_state["note_history"] = st.session_state["note_history"][:50]
-
-
-def ai_transform_note(instruction: str, model: str, temperature: float = 0.2, max_tokens: int = DEFAULT_MAX_TOKENS) -> str:
-    src = (st.session_state.get("note_md") or "").strip() or (st.session_state.get("note_input") or "").strip()
-    prompt = f"""Transform the following note into well-organized Markdown.
-
-Rules:
-- Preserve meaning. Do not invent facts.
-- Use headings, bullets, and short sections.
-- If the note is messy, normalize structure.
-- If there are code blocks, keep them as fenced code blocks.
-- If there are tasks, format them as checklists.
-
-INSTRUCTION:
-{instruction}
-
-NOTE:
-{src}
-"""
-    text, _usage = call_llm(
-        model=model,
-        system_prompt="You are a senior technical writer and information architect.",
-        prompt=prompt,
-        temperature=temperature,
-        max_tokens=max_tokens,
+def md_download_button(label: str, filename: str, content: str, mime: str = "text/markdown") -> None:
+    st.download_button(
+        label=label,
+        file_name=filename,
+        data=content.encode("utf-8"),
+        mime=mime,
+        use_container_width=True,
     )
-    return text
+
+def workspace_paths() -> Tuple[str, str]:
+    root = st.session_state.get("dir_workspace_root", os.path.abspath("./workspace"))
+    scans = os.path.join(root, "scans")
+    ocr = os.path.join(root, "ocr")
+    os.makedirs(scans, exist_ok=True)
+    os.makedirs(ocr, exist_ok=True)
+    return scans, ocr
 
 
-def highlight_keywords(md_text: str, keywords: List[str], color_hex: str) -> str:
-    if not md_text or not keywords:
-        return md_text
-    parts = re.split(r"(```.*?```)", md_text, flags=re.DOTALL)
-    out_parts = []
-    for p in parts:
-        if p.startswith("```") and p.endswith("```"):
-            out_parts.append(p)
-            continue
-        for kw in keywords:
-            if not kw:
+# -------------------------
+# Directory Scan / OCR
+# -------------------------
+
+def should_exclude(name: str, ignores: set) -> bool:
+    if name.startswith("."):
+        return True
+    return name in ignores
+
+def scan_directory_to_markdown(root_path: str, ignores: set) -> Tuple[str, List[dict], List[str], List[str]]:
+    """
+    Returns: (markdown, stats_rows, excluded_paths, pdf_paths)
+    """
+    excluded: List[str] = []
+    pdfs: List[str] = []
+    ext_counts: Dict[str, int] = {}
+    file_count = 0
+    folder_count = 0
+
+    lines = []
+    lines.append(f"# Directory Inventory")
+    lines.append("")
+    lines.append(f"- Root: `{root_path}`")
+    lines.append(f"- Scanned at: `{now_iso()}`")
+    lines.append("")
+
+    def walk(path: str, depth: int = 0) -> None:
+        nonlocal file_count, folder_count
+        try:
+            entries = sorted(os.listdir(path))
+        except Exception as e:
+            excluded.append(f"{path} (unreadable: {e})")
+            return
+
+        for name in entries:
+            if should_exclude(name, ignores):
+                excluded.append(os.path.join(path, name))
                 continue
-            pattern = re.compile(rf"(?i)\b({re.escape(kw)})\b")
-            p = pattern.sub(
-                rf"<mark style='background:{color_hex}; padding:0 3px; border-radius:6px;'>\1</mark>",
-                p
-            )
-        out_parts.append(p)
-    return "".join(out_parts)
+            full = os.path.join(path, name)
+            prefix = "  " * depth + "- "
+            if os.path.isdir(full):
+                folder_count += 1
+                lines.append(f"{prefix}**{name}/**")
+                walk(full, depth + 1)
+            else:
+                file_count += 1
+                ext = os.path.splitext(name)[1].lower() or "(no_ext)"
+                ext_counts[ext] = ext_counts.get(ext, 0) + 1
+                lines.append(f"{prefix}{name}")
+                if ext == ".pdf":
+                    pdfs.append(full)
 
+    walk(root_path, 0)
 
-# =========================
-# Sidebar
-# =========================
-with st.sidebar:
-    st.markdown(f"### {t('app_title')}")
-    st.caption(f"v{APP_VERSION}")
+    lines.append("")
+    lines.append("## Summary")
+    lines.append("")
+    lines.append(f"- Total folders: **{folder_count}**")
+    lines.append(f"- Total files: **{file_count}**")
+    lines.append("")
 
-    card_open(t("sidebar_controls"), "Aesthetic Intelligence + Agentic Chains")
+    rows = [{"extension": k, "count": v} for k, v in sorted(ext_counts.items(), key=lambda x: (-x[1], x[0]))]
+    if rows:
+        lines.append("| Extension | Count |")
+        lines.append("|---|---:|")
+        for r in rows:
+            lines.append(f"| `{r['extension']}` | {r['count']} |")
+        lines.append("")
 
-    theme_mode = st.radio(
-        t("theme_mode"),
-        options=[t("light"), t("dark")],
-        index=0 if st.session_state["theme_mode"] == "Light" else 1,
-        horizontal=True,
-    )
-    st.session_state["theme_mode"] = "Light" if theme_mode == t("light") else "Dark"
+    lines.append("## Excluded (hidden/common ignores)")
+    lines.append("")
+    if excluded:
+        for p in excluded[:5000]:
+            lines.append(f"- `{p}`")
+        if len(excluded) > 5000:
+            lines.append(f"- ... truncated, total excluded: {len(excluded)}")
+    else:
+        lines.append("- (none)")
 
-    lang = st.selectbox(
-        t("language"),
-        options=["en", "zh-TW"],
-        index=0 if st.session_state["lang"] == "en" else 1,
-        format_func=lambda x: "English" if x == "en" else "繁體中文",
-    )
-    st.session_state["lang"] = lang
+    return "\n".join(lines), rows, excluded, pdfs
 
-    style_labels = {s["id"]: s["label"] for s in PAINTER_STYLES}
-    painter = st.selectbox(
-        t("painter_style"),
-        options=[s["id"] for s in PAINTER_STYLES],
-        index=[s["id"] for s in PAINTER_STYLES].index(st.session_state["painter"]),
-        format_func=lambda x: style_labels.get(x, x),
-    )
-    st.session_state["painter"] = painter
+def extract_pdf_text_first_pages(pdf_path: str, pages: int) -> str:
+    if PdfReader is None:
+        raise RuntimeError("pypdf not installed (pip install pypdf)")
+    reader = PdfReader(pdf_path)
+    out = []
+    for i in range(min(pages, len(reader.pages))):
+        try:
+            txt = reader.pages[i].extract_text() or ""
+        except Exception:
+            txt = ""
+        out.append(f"## Page {i+1}\n\n{txt.strip()}\n")
+    return "\n".join(out).strip()
 
-    colA, colB = st.columns([1, 1])
-    with colA:
-        if st.button(t("jackpot"), use_container_width=True):
-            st.session_state["painter"] = random.choice(PAINTER_STYLES)["id"]
-            st.rerun()
-    with colB:
-        if st.button("Repaint UI", use_container_width=True):
-            st.rerun()
-    card_close()
+def ocr_pdf_first_pages(pdf_path: str, pages: int, langs: List[str]) -> str:
+    if pytesseract is None or Image is None:
+        raise RuntimeError("pytesseract and pillow required for OCR (pip install pytesseract pillow)")
+    if convert_from_path is None:
+        raise RuntimeError("pdf2image required for OCR rendering (pip install pdf2image)")
 
-    divider()
+    lang = "+".join(langs) if langs else "eng"
 
-    card_open(t("nav"), "Tabs")
-    tab = st.radio(
+    # pdf2image uses poppler under the hood; on some environments poppler is needed.
+    # This function will raise if poppler is missing.
+    images = convert_from_path(pdf_path, first_page=1, last_page=pages)
+    parts = []
+    for idx, img in enumerate(images, start=1):
+        txt = pytesseract.image_to_string(img, lang=lang)
+        parts.append(f"## Page {idx}\n\n{txt.strip()}\n")
+    return "\n".join(parts).strip()
+
+def build_pdf_ocr_markdown(pdf_path: str, pages: int, langs: List[str], ocr_text_by_page_md: str, summary: Optional[str] = None) -> str:
+    name = os.path.basename(pdf_path)
+    header = [
+        f"# OCR Result: {name}",
         "",
-        options=TAB_KEYS,
-        index=TAB_KEYS.index(st.session_state["active_tab"]),
-        format_func=lambda k: t(k),
-        label_visibility="collapsed",
-    )
-    st.session_state["active_tab"] = tab
-    card_close()
-
-    divider()
-
-    card_open(t("api_status"), "Environment-first, then session input")
-    for provider in ["gemini", "openai", "anthropic", "grok"]:
-        has_env = bool(env_key(provider))
-        has_key = bool(get_api_key(provider))
-        if has_env:
-            wow_badge(f"{provider.upper()}: {t('env_detected')}", "complete")
-        elif has_key:
-            wow_badge(f"{provider.upper()}: OK (session)", "complete")
-        else:
-            wow_badge(f"{provider.upper()}: {t('needs_key')}", "idle")
-    st.caption(t("security_note"))
-    card_close()
-
-inject_css(st.session_state["theme_mode"], st.session_state["painter"])
+        f"- Source: `{pdf_path}`",
+        f"- Pages processed: **{pages}**",
+        f"- OCR languages: `{'+'.join(langs) if langs else 'eng'}`",
+        f"- Generated at: `{now_iso()}`",
+        "",
+    ]
+    body = [ocr_text_by_page_md, ""]
+    if summary:
+        body += ["## Summary", "", summary.strip(), ""]
+    return "\n".join(header + body).strip()
 
 
-# =========================
-# Header WOW Status Strip
-# =========================
-style = get_style(st.session_state["painter"])
-st.markdown(
-    f"""
-    <div class="wow-card" style="padding:14px 16px; display:flex; align-items:center; justify-content:space-between; gap:14px;">
-      <div>
-        <div style="font-weight:800; font-size:18px;">{t('app_title')}</div>
-        <div style="color: var(--wow-muted); font-size:12px;">
-          A painter-themed agentic workspace • Models: Gemini / OpenAI / Anthropic / Grok
-        </div>
-      </div>
-      <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">
-        <span class="wow-badge"><span class="wow-dot complete"></span>Accent <span style="color:var(--wow-accent); font-weight:700;">{style['accent']}</span></span>
-        <span class="wow-badge"><span class="wow-dot complete"></span>Style <b>{style['label']}</b></span>
-        <span class="wow-badge"><span class="wow-dot complete"></span>Mode <b>{st.session_state["theme_mode"]}</b></span>
-        <span class="wow-badge"><span class="wow-dot complete"></span>Lang <b>{st.session_state["lang"]}</b></span>
-      </div>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-st.write("")
+# -------------------------
+# UI Components
+# -------------------------
+
+def ui_header_controls() -> None:
+    col1, col2, col3, col4 = st.columns([2.3, 1.0, 1.2, 1.1], vertical_alignment="center")
+    with col1:
+        st.markdown(f"## {t('title')}")
+        st.markdown(
+            f"<span class='wow-chip'>v2.0.0</span>"
+            f"<span class='wow-chip'>Streamlit</span>"
+            f"<span class='wow-chip'>{st.session_state.get('style')}</span>",
+            unsafe_allow_html=True,
+        )
+    with col2:
+        st.selectbox(t("theme_mode"), THEME_MODES, key="theme_mode")
+        st.selectbox(t("language"), UI_LANG, key="lang")
+    with col3:
+        st.selectbox(t("style"), PAINTER_STYLES, key="style")
+    with col4:
+        if st.button(t("jackpot"), use_container_width=True):
+            st.session_state.jackpot_seed += 1
+            idx = (int(time.time()) + st.session_state.jackpot_seed) % len(PAINTER_STYLES)
+            st.session_state.style = PAINTER_STYLES[idx]
+            log_event("ui", "Jackslot style selected", {"style": st.session_state.style})
+
+def ui_status_bar() -> None:
+    providers = ["openai", "gemini", "anthropic", "grok"]
+    chips = []
+    for p in providers:
+        level, text = provider_status(p)
+        css = "wow-ok" if level == "ok" else ("wow-warn" if level == "warn" else "wow-bad")
+        chips.append(f"<span class='wow-chip {css}'>{p.upper()}: {text}</span>")
+    chips.append(f"<span class='wow-chip'>Jobs: {st.session_state.get('job_queue', 0)}</span>")
+    st.markdown("".join(chips), unsafe_allow_html=True)
 
 
-# =========================
-# Dashboard
-# =========================
-def render_dashboard():
-    steps = st.session_state["chain_steps"]
-    if not steps:
+# -------------------------
+# Pages
+# -------------------------
+
+def page_dashboard() -> None:
+    st.subheader(t("nav_dashboard"))
+
+    logs = st.session_state.logs
+    total = len(logs)
+    errors = sum(1 for e in logs if e["kind"] == "error")
+    runs = sum(1 for e in logs if e["kind"] == "run")
+    success = sum(1 for e in logs if e["kind"] == "run_ok")
+    avg_latency = None
+    latencies = [e["meta"].get("latency_s") for e in logs if e["kind"] == "run_ok" and isinstance(e.get("meta", {}).get("latency_s"), (int, float))]
+    if latencies:
+        avg_latency = round(sum(latencies) / len(latencies), 3)
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Events", total)
+    c2.metric("Runs", runs)
+    c3.metric("Success", success)
+    c4.metric("Errors", errors)
+
+    c5, c6, c7 = st.columns(3)
+    c5.metric("Avg latency (s)", avg_latency if avg_latency is not None else "—")
+    c6.metric("Theme", st.session_state.get("theme_mode"))
+    c7.metric("Language", st.session_state.get("lang"))
+
+    st.markdown("---")
+
+    if pd is not None and alt is not None and logs:
+        df = pd.DataFrame(logs)
+        df["ts"] = pd.to_datetime(df["ts"])
+        df["date"] = df["ts"].dt.floor("min")
+        by_kind = df.groupby(["date", "kind"]).size().reset_index(name="count")
+
+        st.markdown("### Timeline")
+        chart = (
+            alt.Chart(by_kind)
+            .mark_line(point=True)
+            .encode(
+                x="date:T",
+                y="count:Q",
+                color="kind:N",
+                tooltip=["date:T", "kind:N", "count:Q"],
+            )
+            .properties(height=240)
+        )
+        st.altair_chart(chart, use_container_width=True)
+
+    st.markdown("### " + t("logs"))
+    with st.expander("Filters", expanded=False):
+        kinds = sorted(list({e["kind"] for e in logs})) if logs else []
+        selected = st.multiselect("Kinds", kinds, default=kinds)
+        query = st.text_input("Search", value="")
+    filtered = []
+    for e in logs:
+        if selected and e["kind"] not in selected:
+            continue
+        blob = (e["message"] or "") + " " + json.dumps(e.get("meta", {}), ensure_ascii=False)
+        if query and query.lower() not in blob.lower():
+            continue
+        filtered.append(e)
+
+    for e in filtered[:200]:
+        st.markdown(f"- `{e['ts']}` **{e['kind']}** — {e['message']}")
+
+    colA, colB = st.columns(2)
+    with colA:
+        if st.button(t("export_logs"), use_container_width=True):
+            log_event("ui", "Export logs requested")
+        md_download_button(t("download_md"), "logs.json", json.dumps(logs, indent=2, ensure_ascii=False), mime="application/json")
+
+    with colB:
+        # Simple session bundle: logs + primary artifacts
+        bundle = {
+            "exported_at": now_iso(),
+            "ui": {"lang": st.session_state.lang, "theme": st.session_state.theme_mode, "style": st.session_state.style},
+            "logs": logs,
+            "notes_md": st.session_state.get("notes_md", ""),
+            "directory_md": st.session_state.get("dir_scan_md", ""),
+            "ocr_outputs": st.session_state.get("ocr_outputs", {}),
+        }
+        md_download_button(t("export_bundle"), "session_bundle.json", json.dumps(bundle, indent=2, ensure_ascii=False), mime="application/json")
+
+def page_agents() -> None:
+    st.subheader(t("nav_agents"))
+
+    if st.session_state.agents_config is None:
+        st.session_state.agents_config = load_agents_yaml("agents.yaml")
+        st.session_state.agent_chain = st.session_state.agents_config.get("agents", [])
+
+    chain = st.session_state.agent_chain
+    if not chain:
+        st.info("No agents defined.")
         return
-    df = pd.DataFrame([{
-        "step": f"{i+1}. {s.get('name','')}",
-        "status": s.get("status", "idle"),
-        "latency_s": float(s.get("latency_s") or 0.0),
-        "input_tokens": int((s.get("usage") or {}).get("inputTokens") or 0),
-        "output_tokens": int((s.get("usage") or {}).get("outputTokens") or 0),
-        "model": s.get("model", ""),
-    } for i, s in enumerate(steps)])
 
-    total_in = int(df["input_tokens"].sum())
-    total_out = int(df["output_tokens"].sum())
-    total_latency = float(df["latency_s"].sum())
-    completed = int((df["status"] == "complete").sum())
-    errors = int((df["status"] == "error").sum())
-
-    card_open(t("dashboard"), "Latency & Token Usage by Step")
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Steps", len(df))
-    c2.metric("Completed", completed)
-    c3.metric("Errors", errors)
-    c4.metric("Input Tokens", total_in)
-    c5.metric("Output Tokens", total_out)
-
-    st.caption(f"Total latency: {total_latency:.2f}s")
-
-    lat_chart = alt.Chart(df).mark_bar().encode(
-        x=alt.X("step:N", sort=None, title="Step"),
-        y=alt.Y("latency_s:Q", title="Latency (s)"),
-        color=alt.Color("status:N", legend=alt.Legend(title="Status")),
-        tooltip=["step", "model", "status", "latency_s"]
-    ).properties(height=220)
-
-    tokens_long = df.melt(
-        id_vars=["step", "status", "model"],
-        value_vars=["input_tokens", "output_tokens"],
-        var_name="token_type",
-        value_name="tokens",
+    st.markdown("### " + t("input"))
+    st.session_state.agent_input = st.text_area(
+        t("input"),
+        value=st.session_state.agent_input,
+        height=180,
+        label_visibility="collapsed",
+        placeholder="Paste your input here...",
     )
-    tok_chart = alt.Chart(tokens_long).mark_bar().encode(
-        x=alt.X("step:N", sort=None, title="Step"),
-        y=alt.Y("tokens:Q", stack=True, title="Tokens"),
-        color=alt.Color("token_type:N", legend=alt.Legend(title="Token Type")),
-        tooltip=["step", "model", "token_type", "tokens"]
-    ).properties(height=220)
 
-    st.altair_chart(lat_chart, use_container_width=True)
-    st.altair_chart(tok_chart, use_container_width=True)
-    card_close()
+    st.session_state.agent_approved_output = st.session_state.agent_input
 
+    st.markdown("---")
+    st.markdown("### Agent Steps (run one-by-one with editable handoff)")
 
-render_dashboard()
-st.write("")
+    for idx, agent in enumerate(chain):
+        step_id = agent.get("id", f"step_{idx}")
+        step_name = agent.get("name", step_id)
+        output_type = agent.get("output_type", "text")
+        default_model = agent.get("default_model", "gpt-4o-mini")
+        default_prompt = agent.get("prompt", "CONTENT:\n{{input}}")
 
+        st.session_state.agent_outputs.setdefault(step_id, "")
+        st.session_state.agent_outputs_view.setdefault(step_id, "markdown" if output_type == "markdown" else "text")
 
-# =========================
-# Tabs
-# =========================
-active = st.session_state["active_tab"]
+        with st.expander(f"{idx+1}. {step_name}", expanded=(idx == 0)):
+            st.caption(agent.get("description", ""))
 
-if active == "workspace":
-    left, right = st.columns([1.05, 1.35], gap="large")
+            col1, col2 = st.columns([1.2, 1.0])
+            with col1:
+                model = st.selectbox(
+                    t("model"),
+                    options=sum(MODEL_CATALOG.values(), []),
+                    index=(sum(MODEL_CATALOG.values(), []).index(default_model) if default_model in sum(MODEL_CATALOG.values(), []) else 0),
+                    key=f"agent_model_{step_id}",
+                )
+            with col2:
+                temperature = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05, key=f"agent_temp_{step_id}")
 
-    with left:
-        card_open(t("doc_ingest"), "Text ingestion + Coral formatting")
-        st.subheader(t("input_doc"))
+            prompt_template = st.text_area(
+                t("prompt"),
+                value=st.session_state.get(f"agent_prompt_{step_id}", default_prompt),
+                height=180,
+                key=f"agent_prompt_{step_id}",
+            )
 
-        up = st.file_uploader(t("upload_files"), accept_multiple_files=True, type=None)
+            st.markdown("#### Input to this agent")
+            st.code(st.session_state.agent_approved_output[:4000] + ("..." if len(st.session_state.agent_approved_output) > 4000 else ""))
+
+            run_col, view_col = st.columns([1.0, 1.0])
+            with run_col:
+                if st.button(t("run"), key=f"run_{step_id}", use_container_width=True):
+                    provider = infer_provider(model)
+                    final_prompt = render_prompt(prompt_template, st.session_state.agent_approved_output)
+
+                    log_event("run", f"Agent run: {step_name}", {"step_id": step_id, "provider": provider, "model": model})
+                    st.session_state.job_queue += 1
+                    try:
+                        res = llm_call(provider=provider, model=model, prompt=final_prompt, temperature=temperature)
+                        st.session_state.agent_outputs[step_id] = res.text
+                        log_event("run_ok", f"Agent ok: {step_name}", {**res.meta, "step_id": step_id})
+                    except Exception as e:
+                        set_provider_error(provider, str(e))
+                        log_event("run_fail", f"Agent failed: {step_name}", {"step_id": step_id, "provider": provider, "model": model})
+                    finally:
+                        st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
+
+            with view_col:
+                st.session_state.agent_outputs_view[step_id] = st.radio(
+                    t("view"),
+                    options=[t("text_view"), t("markdown_view")],
+                    index=1 if st.session_state.agent_outputs_view[step_id] == "markdown" else 0,
+                    horizontal=True,
+                    key=f"view_{step_id}",
+                )
+                st.session_state.agent_outputs_view[step_id] = "markdown" if st.session_state.agent_outputs_view[step_id] == t("markdown_view") else "text"
+
+            st.markdown("#### " + t("output"))
+            edited = st.text_area(
+                t("edit_output"),
+                value=st.session_state.agent_outputs[step_id],
+                height=220,
+                key=f"out_{step_id}",
+            )
+            st.session_state.agent_outputs[step_id] = edited
+
+            if st.session_state.agent_outputs_view[step_id] == "markdown":
+                st.markdown("#### " + t("render_preview"))
+                st.markdown(edited, unsafe_allow_html=True)
+            else:
+                st.code(edited)
+
+            if st.button(t("approve_next"), key=f"approve_{step_id}", use_container_width=True):
+                st.session_state.agent_approved_output = edited
+                log_event("handoff", f"Approved output for next step: {step_name}", {"step_id": step_id, "hash": stable_hash(edited)})
+
+def page_pipeline() -> None:
+    st.subheader(t("nav_pipeline"))
+    st.info("Pipeline runner reuses the same agent chain. Use Agents for manual step gating; use Pipeline here for fast sequential execution.")
+
+    if st.session_state.agents_config is None:
+        st.session_state.agents_config = load_agents_yaml("agents.yaml")
+        st.session_state.agent_chain = st.session_state.agents_config.get("agents", [])
+
+    chain = st.session_state.agent_chain
+    if not chain:
+        st.info("No agents defined.")
+        return
+
+    st.markdown("### Pipeline Input")
+    pipeline_input = st.text_area("Pipeline input", value=st.session_state.get("pipeline_input", ""), height=180)
+    st.session_state.pipeline_input = pipeline_input
+
+    auto_advance = st.toggle("Auto-advance without manual approval", value=True)
+
+    if st.button("Run pipeline", use_container_width=True):
+        st.session_state.job_queue += 1
+        try:
+            current = pipeline_input
+            for idx, agent in enumerate(chain):
+                step_id = agent.get("id", f"step_{idx}")
+                step_name = agent.get("name", step_id)
+                model = st.session_state.get(f"agent_model_{step_id}", agent.get("default_model", "gpt-4o-mini"))
+                prompt_template = st.session_state.get(f"agent_prompt_{step_id}", agent.get("prompt", "CONTENT:\n{{input}}"))
+                temperature = st.session_state.get(f"agent_temp_{step_id}", 0.2)
+                provider = infer_provider(model)
+
+                final_prompt = render_prompt(prompt_template, current)
+                log_event("run", f"Pipeline step run: {step_name}", {"step_id": step_id, "provider": provider, "model": model})
+
+                res = llm_call(provider=provider, model=model, prompt=final_prompt, temperature=temperature)
+                st.session_state.agent_outputs[step_id] = res.text
+                log_event("run_ok", f"Pipeline step ok: {step_name}", {**res.meta, "step_id": step_id})
+
+                if auto_advance:
+                    current = res.text
+                else:
+                    current = st.session_state.agent_outputs[step_id]
+
+            st.success("Pipeline completed.")
+        except Exception as e:
+            log_event("error", f"Pipeline failed: {e}")
+            st.error(str(e))
+        finally:
+            st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
+
+    st.markdown("### Latest Outputs")
+    for idx, agent in enumerate(chain):
+        step_id = agent.get("id", f"step_{idx}")
+        step_name = agent.get("name", step_id)
+        with st.expander(step_name, expanded=False):
+            out = st.session_state.agent_outputs.get(step_id, "")
+            st.text_area("Output", value=out, height=160, key=f"pipeline_view_{step_id}")
+
+def page_brain() -> None:
+    st.subheader(t("nav_brain"))
+    st.caption("Multi-provider chat playground. Optionally inject context from Notes / latest approved agent output / OCR output.")
+
+    col1, col2 = st.columns([1.2, 1.0])
+    with col1:
+        model = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="brain_model")
+    with col2:
+        temperature = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05, key="brain_temp")
+
+    inject_note = st.toggle("Inject current Note Markdown", value=False)
+    inject_agent = st.toggle("Inject latest approved agent output", value=True)
+    inject_ocr = st.toggle("Inject selected OCR markdown", value=False)
+
+    ocr_key = None
+    if inject_ocr and st.session_state.get("ocr_outputs"):
+        ocr_key = st.selectbox("Select OCR artifact", options=list(st.session_state.ocr_outputs.keys()))
+
+    context_parts = []
+    if inject_note and st.session_state.get("notes_md"):
+        context_parts.append("NOTE MARKDOWN:\n" + st.session_state.notes_md)
+    if inject_agent and st.session_state.get("agent_approved_output"):
+        context_parts.append("AGENT APPROVED OUTPUT:\n" + st.session_state.agent_approved_output)
+    if inject_ocr and ocr_key:
+        context_parts.append("OCR MARKDOWN:\n" + st.session_state.ocr_outputs.get(ocr_key, ""))
+
+    context = "\n\n---\n\n".join(context_parts).strip()
+
+    st.markdown("### Chat")
+    if "brain_chat" not in st.session_state:
+        st.session_state.brain_chat = []
+
+    for msg in st.session_state.brain_chat[-20:]:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"], unsafe_allow_html=True)
+
+    user_msg = st.chat_input("Type a message...")
+    if user_msg:
+        st.session_state.brain_chat.append({"role": "user", "content": user_msg})
+        with st.chat_message("user"):
+            st.markdown(user_msg)
+
+        provider = infer_provider(model)
+        prompt = user_msg if not context else f"{context}\n\nUSER:\n{user_msg}"
+        st.session_state.job_queue += 1
+        try:
+            res = llm_call(provider=provider, model=model, prompt=prompt, temperature=temperature)
+            st.session_state.brain_chat.append({"role": "assistant", "content": res.text})
+            with st.chat_message("assistant"):
+                st.markdown(res.text, unsafe_allow_html=True)
+            log_event("run_ok", "Brain chat ok", {**res.meta})
+        except Exception as e:
+            set_provider_error(provider, str(e))
+            st.error(str(e))
+        finally:
+            st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
+
+def page_notes() -> None:
+    st.subheader(t("nav_notes"))
+
+    st.markdown("### Input")
+    st.session_state.notes_raw = st.text_area(
+        "Paste text",
+        value=st.session_state.notes_raw,
+        height=160,
+        label_visibility="collapsed",
+        placeholder="Paste raw notes here...",
+    )
+
+    col1, col2, col3 = st.columns([1.2, 1.0, 1.0])
+    with col1:
+        model = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="notes_transform_model")
+    with col2:
+        temperature = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05, key="notes_transform_temp")
+    with col3:
+        if st.button(t("transform_to_md"), use_container_width=True):
+            provider = infer_provider(model)
+            prompt = (
+                "Transform the following text into clean Markdown.\n"
+                "Rules:\n- Preserve meaning\n- Use headings and bullet points\n- Do not invent facts\n\n"
+                f"TEXT:\n{st.session_state.notes_raw}"
+            )
+            st.session_state.job_queue += 1
+            try:
+                res = llm_call(provider=provider, model=model, prompt=prompt, temperature=temperature)
+                st.session_state.notes_md = res.text
+                log_event("run_ok", "Notes transform ok", {**res.meta})
+            except Exception as e:
+                set_provider_error(provider, str(e))
+                st.error(str(e))
+            finally:
+                st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
+
+    st.markdown("---")
+    st.markdown("### Note (editable)")
+    view = st.radio(t("view"), options=[t("text_view"), t("markdown_view")], horizontal=True, index=1)
+    st.session_state.notes_view = "markdown" if view == t("markdown_view") else "text"
+
+    st.session_state.notes_md = st.text_area(
+        "Markdown",
+        value=st.session_state.notes_md,
+        height=240,
+        label_visibility="collapsed",
+        placeholder="Your markdown note will appear here...",
+    )
+
+    if st.session_state.notes_view == "markdown":
+        st.markdown("#### " + t("render_preview"))
+        st.markdown(st.session_state.notes_md, unsafe_allow_html=True)
+
+    md_download_button(t("download_md"), "note.md", st.session_state.notes_md)
+
+    st.markdown("---")
+    st.markdown("### " + t("tools"))
+
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+        t("ai_formatting"),
+        t("ai_keywords"),
+        t("ai_entities"),
+        t("ai_chat"),
+        t("ai_summary"),
+        t("ai_magic_action"),
+        t("ai_magic_consistency"),
+    ])
+
+    with tab1:
+        st.caption("Refine formatting and structure.")
+        m = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="notes_fmt_model")
+        temp = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05, key="notes_fmt_temp")
+        mode = st.selectbox("Format mode", ["Minimal", "Meeting notes", "Technical spec", "Study notes"], index=1)
+        if st.button("Apply formatting", use_container_width=True):
+            provider = infer_provider(m)
+            prompt = (
+                f"Reformat the markdown below as '{mode}'.\n"
+                "Return Markdown only.\n"
+                "Rules: preserve meaning; do not invent facts.\n\n"
+                f"MARKDOWN:\n{st.session_state.notes_md}"
+            )
+            st.session_state.job_queue += 1
+            try:
+                res = llm_call(provider=provider, model=m, prompt=prompt, temperature=temp)
+                st.session_state.notes_md = res.text
+                log_event("run_ok", "Notes formatting ok", {**res.meta, "mode": mode})
+            except Exception as e:
+                set_provider_error(provider, str(e))
+                st.error(str(e))
+            finally:
+                st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
+
+    with tab2:
+        st.caption("Highlight keywords with chosen colors (renders via HTML in Streamlit).")
+        group1 = st.text_area("Keywords group 1 (comma or newline separated)", value="API, model, prompt", height=80)
+        color1 = st.color_picker("Color group 1", value="#FFF59D")
+        group2 = st.text_area("Keywords group 2", value="risk, error, failure", height=80)
+        color2 = st.color_picker("Color group 2", value="#FFCDD2")
+        if st.button("Generate highlighted markdown preview", use_container_width=True):
+            highlighted = highlight_keywords_markdown(st.session_state.notes_md, [(group1, color1), (group2, color2)])
+            st.markdown("#### Preview")
+            st.markdown(highlighted, unsafe_allow_html=True)
+            st.markdown("#### Legend")
+            st.markdown(
+                f"- <span style='background:{color1}; padding:1px 4px; border-radius:6px;'>Group 1</span>: {group1}\n"
+                f"- <span style='background:{color2}; padding:1px 4px; border-radius:6px;'>Group 2</span>: {group2}",
+                unsafe_allow_html=True,
+            )
+
+    with tab3:
+        st.caption("Extract exactly 20 entities into a markdown table.")
+        m = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="notes_ent_model")
+        temp = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05, key="notes_ent_temp")
+        if st.button("Generate entities table", use_container_width=True):
+            provider = infer_provider(m)
+            prompt = (
+                "Extract exactly 20 entities from the note below.\n"
+                "Return a Markdown table with columns: Entity | Type | Context snippet | Why it matters | Follow-up question.\n"
+                "If there are fewer than 20, create best-effort placeholders clearly labeled.\n\n"
+                f"NOTE:\n{st.session_state.notes_md}"
+            )
+            st.session_state.job_queue += 1
+            try:
+                res = llm_call(provider=provider, model=m, prompt=prompt, temperature=temp)
+                st.markdown(res.text, unsafe_allow_html=True)
+                log_event("run_ok", "Notes entities ok", {**res.meta})
+            except Exception as e:
+                set_provider_error(provider, str(e))
+                st.error(str(e))
+            finally:
+                st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
+
+    with tab4:
+        st.caption("Chat using the current note as context.")
+        m = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="notes_chat_model")
+        temp = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05, key="notes_chat_temp")
+
+        if "notes_chat" not in st.session_state:
+            st.session_state.notes_chat = []
+
+        for msg in st.session_state.notes_chat[-20:]:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"], unsafe_allow_html=True)
+
+        msg = st.chat_input("Ask about the note...")
+        if msg:
+            st.session_state.notes_chat.append({"role": "user", "content": msg})
+            provider = infer_provider(m)
+            prompt = (
+                "Use the note below as the only source of truth. Quote relevant snippets when helpful.\n\n"
+                f"NOTE:\n{st.session_state.notes_md}\n\n"
+                f"QUESTION:\n{msg}"
+            )
+            st.session_state.job_queue += 1
+            try:
+                res = llm_call(provider=provider, model=m, prompt=prompt, temperature=temp)
+                st.session_state.notes_chat.append({"role": "assistant", "content": res.text})
+                log_event("run_ok", "Notes chat ok", {**res.meta})
+                st.rerun()
+            except Exception as e:
+                set_provider_error(provider, str(e))
+                st.error(str(e))
+            finally:
+                st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
+
+    with tab5:
+        st.caption("Customizable summary prompt and model.")
+        m = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="notes_sum_model")
+        temp = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05, key="notes_sum_temp")
+        default_prompt = (
+            "Summarize the note in Markdown.\n"
+            "Include: TL;DR, Key Points, Action Items, Risks & Unknowns.\n"
+            "Keep it concise and faithful to the note.\n"
+        )
+        sum_prompt = st.text_area("Summary prompt", value=st.session_state.get("notes_sum_prompt", default_prompt), height=140)
+        st.session_state.notes_sum_prompt = sum_prompt
+
+        if st.button("Generate summary", use_container_width=True):
+            provider = infer_provider(m)
+            prompt = f"{sum_prompt}\n\nNOTE:\n{st.session_state.notes_md}"
+            st.session_state.job_queue += 1
+            try:
+                res = llm_call(provider=provider, model=m, prompt=prompt, temperature=temp)
+                st.text_area("Summary (editable)", value=res.text, height=220)
+                st.markdown("#### Preview")
+                st.markdown(res.text, unsafe_allow_html=True)
+                log_event("run_ok", "Notes summary ok", {**res.meta})
+            except Exception as e:
+                set_provider_error(provider, str(e))
+                st.error(str(e))
+            finally:
+                st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
+
+    with tab6:
+        st.caption("Action Forge: tasks, decisions, open questions as tables.")
+        m = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="notes_magic_action_model")
+        temp = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05, key="notes_magic_action_temp")
+        if st.button("Forge actions", use_container_width=True):
+            provider = infer_provider(m)
+            prompt = (
+                "From the note below, produce Markdown with sections:\n"
+                "## Task List (table: Task | Owner | Due | Priority | Notes)\n"
+                "## Decision Log (table: Decision | Rationale | Date | Stakeholders)\n"
+                "## Open Questions (bullet list)\n"
+                "Be faithful to the note; if unknown, leave blank fields.\n\n"
+                f"NOTE:\n{st.session_state.notes_md}"
+            )
+            st.session_state.job_queue += 1
+            try:
+                res = llm_call(provider=provider, model=m, prompt=prompt, temperature=temp)
+                st.markdown(res.text, unsafe_allow_html=True)
+                log_event("run_ok", "Action Forge ok", {**res.meta})
+            except Exception as e:
+                set_provider_error(provider, str(e))
+                st.error(str(e))
+            finally:
+                st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
+
+    with tab7:
+        st.caption("Consistency Guardian: find contradictions, ambiguity, missing definitions; suggest patches.")
+        m = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="notes_magic_consistency_model")
+        temp = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05, key="notes_magic_consistency_temp")
+        if st.button("Run consistency check", use_container_width=True):
+            provider = infer_provider(m)
+            prompt = (
+                "Audit the note for:\n"
+                "- contradictions\n"
+                "- ambiguous references\n"
+                "- missing definitions\n"
+                "- inconsistent numbering/terminology\n\n"
+                "Return Markdown with:\n"
+                "## Issues (table: Issue | Quote/Location | Why it matters | Suggested rewrite)\n"
+                "## Suggested Patch Set (Markdown edits)\n\n"
+                f"NOTE:\n{st.session_state.notes_md}"
+            )
+            st.session_state.job_queue += 1
+            try:
+                res = llm_call(provider=provider, model=m, prompt=prompt, temperature=temp)
+                st.markdown(res.text, unsafe_allow_html=True)
+                log_event("run_ok", "Consistency Guardian ok", {**res.meta})
+            except Exception as e:
+                set_provider_error(provider, str(e))
+                st.error(str(e))
+            finally:
+                st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
+
+def page_directory_ocr() -> None:
+    st.subheader(t("nav_directory"))
+
+    if is_hf_spaces():
+        st.info(t("space_fs_note"))
+
+    scans_dir, ocr_dir = workspace_paths()
+
+    ignores = set(DEFAULT_IGNORES)
+    with st.expander("Ignore settings", expanded=False):
+        extra = st.text_input("Additional ignores (comma-separated)", value="")
+        if extra.strip():
+            for x in extra.split(","):
+                x = x.strip()
+                if x:
+                    ignores.add(x)
+
+    source = st.radio(t("dir_mode"), options=[t("dir_mode_path"), t("dir_mode_zip")], horizontal=True)
+
+    root_path = ""
+    if source == t("dir_mode_path"):
+        root_path = st.text_input(t("dir_mode_path"), value=st.session_state.get("dir_scan_root", ""))
+        st.session_state.dir_scan_root = root_path
+    else:
+        up = st.file_uploader("Upload zip containing a directory", type=["zip"])
         if up:
-            texts = []
-            for f in up:
-                try:
-                    data = f.read()
-                    texts.append(data.decode("utf-8", errors="ignore"))
-                except Exception:
-                    texts.append("")
-            st.session_state["doc_text"] = "\n\n".join([x for x in texts if x]).strip()
+            # extract to workspace/scans/<ziphash>/
+            zbytes = up.read()
+            zhash = stable_hash(str(len(zbytes)) + up.name)
+            extract_root = os.path.join(scans_dir, f"zip_{zhash}")
+            if os.path.exists(extract_root):
+                shutil.rmtree(extract_root, ignore_errors=True)
+            os.makedirs(extract_root, exist_ok=True)
+            with zipfile.ZipFile(io.BytesIO(zbytes), "r") as z:
+                z.extractall(extract_root)
+            root_path = extract_root
+            st.session_state.dir_scan_root = root_path
+            st.success(f"Extracted to: {extract_root}")
 
-        st.session_state["doc_text"] = st.text_area(
-            t("paste_text"),
-            value=st.session_state.get("doc_text", ""),
-            height=220,
-        )
+    if st.button(t("scan_dir"), use_container_width=True, disabled=not bool(root_path.strip())):
+        try:
+            md, rows, excluded, pdfs = scan_directory_to_markdown(root_path.strip(), ignores)
+            st.session_state.dir_scan_md = md
+            st.session_state.dir_scan_excluded = excluded
+            st.session_state.dir_found_pdfs = pdfs
+            log_event("run_ok", "Directory scan ok", {"root": root_path, "pdfs": len(pdfs)})
+        except Exception as e:
+            log_event("error", f"Directory scan failed: {e}")
+            st.error(str(e))
 
-        col1, col2 = st.columns([1, 1])
-        with col1:
-            if st.button(t("apply_coral"), use_container_width=True):
+    if st.session_state.get("dir_scan_md"):
+        st.markdown("### directory.md (editable)")
+        st.session_state.dir_scan_md = st.text_area("directory.md", value=st.session_state.dir_scan_md, height=260, label_visibility="collapsed")
+        st.markdown("#### Preview")
+        st.markdown(st.session_state.dir_scan_md, unsafe_allow_html=True)
+        md_download_button(t("download_md"), "directory.md", st.session_state.dir_scan_md)
+
+    st.markdown("---")
+    st.markdown("### " + t("pdf_ocr"))
+    pdfs = st.session_state.get("dir_found_pdfs", [])
+    if not pdfs:
+        st.caption("No PDFs found yet. Run a directory scan first.")
+        return
+
+    selected = st.multiselect("Select PDFs", options=pdfs, default=pdfs[:5])
+    pages = st.number_input(t("pages"), min_value=1, max_value=20, value=3, step=1)
+    langs_labels = st.multiselect(t("languages"), options=list(OCR_LANG_CHOICES.keys()), default=["English (eng)", "Traditional Chinese (chi_tra)"])
+    langs = [OCR_LANG_CHOICES[x] for x in langs_labels] if langs_labels else ["eng"]
+    ocr_mode = st.selectbox("OCR mode", ["Accuracy", "Speed"], index=0)
+    include_ai_summary = st.toggle("Also generate short AI summary per PDF", value=False)
+
+    sum_model = None
+    if include_ai_summary:
+        sum_model = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="ocr_sum_model")
+
+    if st.button(t("ocr_run"), use_container_width=True, disabled=not bool(selected)):
+        for pdf_path in selected:
+            st.session_state.job_queue += 1
+            try:
+                # OCR attempt first; fallback to direct text extraction if OCR deps missing
+                text_md = ""
+                ocr_err = None
                 try:
-                    coral_model = "gemini-2.5-flash"
-                    coral_prompt = """Format the input into clean Markdown.
-- Use short headings.
-- Use bullet lists.
-- Highlight key terms by wrapping them in **bold**.
-- Add a concise TL;DR at top.
-"""
-                    text, _usage = call_llm(
-                        model=coral_model,
-                        system_prompt="You are CoralFormatter, a meticulous Markdown formatter.",
-                        prompt=f"INPUT:\n{st.session_state.get('doc_text','')}\n\nINSTRUCTION:\n{coral_prompt}",
-                        temperature=0.2,
-                        max_tokens=DEFAULT_MAX_TOKENS,
-                    )
-                    st.session_state["coral_md"] = text
+                    text_md = ocr_pdf_first_pages(pdf_path, int(pages), langs)
                 except Exception as e:
-                    st.warning(f"Coral formatter unavailable: {e}")
-                    st.session_state["coral_md"] = st.session_state.get("doc_text", "")
-        with col2:
-            if st.button(t("reset_chain"), use_container_width=True):
-                reset_chain_outputs()
+                    ocr_err = str(e)
+                    try:
+                        extracted = extract_pdf_text_first_pages(pdf_path, int(pages))
+                        text_md = extracted if extracted else f"## Extraction\n\n(No text extracted)\n"
+                    except Exception as e2:
+                        text_md = f"## Error\n\nOCR failed: `{ocr_err}`\n\nText extraction failed: `{e2}`\n"
 
-        divider()
-        st.caption(t("coral_format"))
-        coral_view = st.radio(t("view_mode"), [t("text"), t("markdown")], horizontal=True, key="coral_view_mode")
-        if coral_view == t("text"):
-            st.text_area("Coral Output", value=st.session_state.get("coral_md", ""), height=240, key="coral_out_text")
-        else:
-            render_markdown_preview(st.session_state.get("coral_md", ""))
-        card_close()
-
-    with right:
-        card_open(t("agent_chain"), "Edit → Run step-by-step → Human-in-the-loop handoff")
-        steps = st.session_state["chain_steps"]
-
-        topc1, topc2 = st.columns([1, 1])
-        with topc1:
-            if st.button(t("run_all"), use_container_width=True):
-                run_all_steps()
-                st.rerun()
-        with topc2:
-            st.write("")
-
-        divider()
-
-        for idx, step in enumerate(steps):
-            cols = st.columns([1.2, 0.9, 0.9])
-            with cols[0]:
-                st.markdown(f"#### {idx+1}. {step.get('name','Agent')}")
-                if step.get("description"):
-                    st.caption(step["description"])
-            with cols[1]:
-                wow_badge(
-                    t(step.get("status", "idle")) if step.get("status") in ["running", "complete", "idle", "error"] else step.get("status", "idle"),
-                    step.get("status", "idle")
-                )
-            with cols[2]:
-                st.caption(f"Model: `{step.get('model','')}`")
-                st.caption(
-                    f"Latency: {float(step.get('latency_s') or 0):.2f}s • "
-                    f"Tok In/Out: {int(step.get('usage',{}).get('inputTokens',0))}/{int(step.get('usage',{}).get('outputTokens',0))}"
-                )
-
-            with st.expander(t("step_config"), expanded=(idx == 0)):
-                cA, cB = st.columns([1, 1])
-                with cA:
-                    step["model"] = st.selectbox(
-                        t("model"),
-                        options=MODEL_OPTIONS,
-                        index=MODEL_OPTIONS.index(step["model"]) if step["model"] in MODEL_OPTIONS else 0,
-                        key=f"model_{step['id']}",
+                summary = None
+                if include_ai_summary and sum_model:
+                    provider = infer_provider(sum_model)
+                    prompt = (
+                        "Summarize the following OCR/extracted text in Markdown (max 10 bullet points).\n"
+                        "Be conservative; if the text is noisy, say so.\n\n"
+                        f"TEXT:\n{text_md[:20000]}"
                     )
-                    step["temperature"] = st.slider(
-                        t("temperature"),
-                        min_value=0.0, max_value=1.0, value=float(step.get("temperature", 0.2)), step=0.05,
-                        key=f"temp_{step['id']}",
-                    )
-                    step["max_tokens"] = st.number_input(
-                        t("max_tokens"),
-                        min_value=256, max_value=200000, value=int(step.get("max_tokens", DEFAULT_MAX_TOKENS)),
-                        step=256,
-                        key=f"maxt_{step['id']}",
-                    )
+                    try:
+                        res = llm_call(provider=provider, model=sum_model, prompt=prompt, temperature=0.2)
+                        summary = res.text
+                    except Exception as e:
+                        set_provider_error(provider, str(e))
+                        summary = f"(AI summary failed: {e})"
 
-                with cB:
-                    step["input_override"] = st.text_area(
-                        "Input override (optional)",
-                        value=step.get("input_override", ""),
-                        height=90,
-                        key=f"in_over_{step['id']}",
-                        help="If set, this step will use this input instead of previous step output.",
-                    )
+                out_md = build_pdf_ocr_markdown(pdf_path, int(pages), langs, text_md, summary=summary)
+                st.session_state.ocr_outputs[pdf_path] = out_md
 
-                step["system_prompt"] = st.text_area(
-                    t("system_prompt"),
-                    value=step.get("system_prompt", ""),
-                    height=120,
-                    key=f"sys_{step['id']}",
-                )
-                step["user_prompt"] = st.text_area(
-                    t("user_prompt"),
-                    value=step.get("user_prompt", ""),
-                    height=120,
-                    key=f"user_{step['id']}",
-                )
+                base = os.path.splitext(os.path.basename(pdf_path))[0]
+                fname = f"{base}_ocr_summary.md"
+                md_download_button(f"Download {fname}", fname, out_md)
+                log_event("run_ok", "PDF OCR ok", {"pdf": pdf_path, "pages": int(pages), "langs": langs, "mode": ocr_mode})
+            except Exception as e:
+                log_event("error", f"PDF OCR failed: {e}", {"pdf": pdf_path})
+                st.error(f"{pdf_path}: {e}")
+            finally:
+                st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
 
-                divider()
-                st.caption(t("step_input"))
-                st.text_area(
-                    "Resolved Input (read-only)",
-                    value=resolved_step_input(idx),
-                    height=140,
-                    key=f"resolved_{step['id']}",
-                    disabled=True,
-                )
+    if st.session_state.get("ocr_outputs"):
+        st.markdown("### OCR Artifacts (editable)")
+        pick = st.selectbox("Select OCR artifact to edit", options=list(st.session_state.ocr_outputs.keys()))
+        st.session_state.ocr_outputs[pick] = st.text_area("OCR markdown", value=st.session_state.ocr_outputs[pick], height=260)
+        st.markdown("#### Preview")
+        st.markdown(st.session_state.ocr_outputs[pick], unsafe_allow_html=True)
+        base = os.path.splitext(os.path.basename(pick))[0]
+        md_download_button(t("download_md"), f"{base}_ocr_summary.md", st.session_state.ocr_outputs[pick])
 
-                run_col, _ = st.columns([1, 4])
-                with run_col:
-                    if st.button(f"{t('run_step')} #{idx+1}", use_container_width=True, key=f"run_{step['id']}"):
-                        run_step(idx)
-                        st.rerun()
+def get_or_create_active_skill() -> dict:
+    skills = st.session_state.skills
+    sid = st.session_state.active_skill_id
+    if sid and any(s["id"] == sid for s in skills):
+        return next(s for s in skills if s["id"] == sid)
 
-                if step.get("error"):
-                    st.error(step["error"])
+    new_skill = {
+        "id": str(uuid.uuid4()),
+        "name": "Untitled Skill",
+        "description": "",
+        "prompt_template": "",
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+    }
+    skills.append(new_skill)
+    st.session_state.active_skill_id = new_skill["id"]
+    return new_skill
 
-                divider()
-                view_mode = st.radio(
-                    t("view_mode"),
-                    [t("text"), t("markdown")],
-                    horizontal=True,
-                    key=f"out_view_{step['id']}",
-                )
+def read_uploaded_doc(upload) -> str:
+    if not upload:
+        return ""
+    name = upload.name.lower()
+    data = upload.read()
+    if name.endswith(".txt") or name.endswith(".md"):
+        return data.decode("utf-8", errors="ignore")
+    if name.endswith(".pdf"):
+        # Attempt text extraction
+        tmp = os.path.join(workspace_paths()[0], f"upload_{stable_hash(upload.name)}.pdf")
+        with open(tmp, "wb") as f:
+            f.write(data)
+        try:
+            return extract_pdf_text_first_pages(tmp, pages=10)
+        except Exception as e:
+            return f"(PDF read failed: {e})"
+    return data.decode("utf-8", errors="ignore")
 
-                st.caption(t("step_output"))
-                if view_mode == t("text"):
-                    st.text_area("Output", value=step.get("output", ""), height=180, key=f"out_text_{step['id']}", disabled=True)
-                else:
-                    render_markdown_preview(step.get("output", ""))
+def page_skill_runner() -> None:
+    st.subheader(t("nav_skill"))
 
-                st.caption(t("edited_output"))
-                edited_view = st.radio(
-                    "Edited output view",
-                    [t("text"), t("markdown")],
-                    horizontal=True,
-                    key=f"edit_view_{step['id']}",
-                )
-                if edited_view == t("text"):
-                    step["edited_output"] = st.text_area("Edited Output", value=step.get("edited_output", ""), height=220, key=f"edited_{step['id']}")
-                else:
-                    step["edited_output"] = st.text_area("Edited Markdown (editable)", value=step.get("edited_output", ""), height=220, key=f"edited_md_{step['id']}")
-                    st.caption("Preview")
-                    render_markdown_preview(step.get("edited_output", ""))
+    skill = get_or_create_active_skill()
+    skills = st.session_state.skills
 
-            divider()
-
-        st.session_state["chain_steps"] = steps
-        card_close()
-
-elif active == "notes":
-    left, right = st.columns([1.05, 1.35], gap="large")
-
+    left, right = st.columns([1.0, 1.5])
     with left:
-        card_open(t("notes"), "Paste → Organize → Polish → Highlight keywords → History restore")
-        st.session_state["note_input"] = st.text_area(
-            t("note_input"),
-            value=st.session_state.get("note_input", ""),
-            height=260,
-        )
+        st.markdown("### Skills")
+        options = {f"{s['name']} ({s['id'][:8]})": s["id"] for s in skills}
+        label_list = list(options.keys())
+        cur_label = None
+        for lab, sid in options.items():
+            if sid == st.session_state.active_skill_id:
+                cur_label = lab
+                break
 
-        colA, colB = st.columns([1, 1])
-        with colA:
-            note_model = st.selectbox(
-                "Model",
-                MODEL_OPTIONS,
-                index=MODEL_OPTIONS.index("gemini-2.5-flash") if "gemini-2.5-flash" in MODEL_OPTIONS else 0
-            )
-        with colB:
-            note_temp = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05)
+        chosen = st.selectbox("Select skill", options=label_list, index=(label_list.index(cur_label) if cur_label in label_list else 0))
+        st.session_state.active_skill_id = options[chosen]
+        skill = next(s for s in skills if s["id"] == st.session_state.active_skill_id)
 
-        if st.button(t("organize_note"), use_container_width=True):
-            push_note_history("Before Organize")
-            st.session_state["note_md"] = st.session_state["note_input"]
-            try:
-                st.session_state["note_md"] = ai_transform_note(
-                    instruction="Organize into a clean, professional Markdown note with clear headings.",
-                    model=note_model,
-                    temperature=note_temp,
-                    max_tokens=DEFAULT_MAX_TOKENS,
-                )
-                push_note_history("Organized")
-            except Exception as e:
-                st.error(str(e))
+        if st.button("New skill", use_container_width=True):
+            st.session_state.active_skill_id = None
+            skill = get_or_create_active_skill()
+            log_event("ui", "Created new skill", {"skill_id": skill["id"]})
 
-        divider()
-
-        st.subheader(t("keep_prompt"))
-        keep_prompt_text = st.text_area(
-            "Prompt",
-            value="Improve clarity and structure. Keep it factual. Output Markdown only.",
-            height=90,
-        )
-        if st.button(t("apply_prompt"), use_container_width=True):
-            push_note_history("Before Keep Prompt")
-            st.session_state["note_md"] = (st.session_state.get("note_md") or "").strip() or st.session_state.get("note_input", "")
-            try:
-                st.session_state["note_md"] = ai_transform_note(
-                    instruction=keep_prompt_text,
-                    model=note_model,
-                    temperature=note_temp,
-                    max_tokens=DEFAULT_MAX_TOKENS,
-                )
-                push_note_history("Applied Keep Prompt")
-            except Exception as e:
-                st.error(str(e))
-
-        divider()
-
-        st.subheader(t("ai_magics"))
-        mag_cols = st.columns(2)
-
-        if mag_cols[0].button(t("ai_formatting"), use_container_width=True):
-            push_note_history("Before AI Formatting")
-            try:
-                st.session_state["note_md"] = ai_transform_note(
-                    instruction="Polish Markdown formatting: consistent headings, bullets, spacing; add a short TL;DR.",
-                    model=note_model,
-                    temperature=0.15,
-                    max_tokens=DEFAULT_MAX_TOKENS,
-                )
-                push_note_history("AI Formatting")
-            except Exception as e:
-                st.error(str(e))
-
-        kw = st.text_input(t("keywords"), value="")
-        kw_color = st.color_picker(t("keyword_color"), value=style["accent"])
-        if mag_cols[1].button(t("apply_keywords"), use_container_width=True):
-            push_note_history("Before Keyword Highlight")
-            kws = [x.strip() for x in kw.split(",") if x.strip()]
-            st.session_state["note_md"] = highlight_keywords(st.session_state.get("note_md", "") or st.session_state.get("note_input", ""), kws, kw_color)
-            push_note_history("Keyword Highlight")
-
-        card_close()
+        if st.button("Duplicate skill", use_container_width=True):
+            clone = dict(skill)
+            clone["id"] = str(uuid.uuid4())
+            clone["name"] = clone["name"] + " (copy)"
+            clone["created_at"] = now_iso()
+            clone["updated_at"] = now_iso()
+            st.session_state.skills.append(clone)
+            st.session_state.active_skill_id = clone["id"]
+            log_event("ui", "Duplicated skill", {"skill_id": clone["id"]})
+            st.rerun()
 
     with right:
-        card_open("Note Editor", "Edit note_md in text/markdown and preview")
-        view = st.radio(t("view_mode"), [t("text"), t("markdown")], horizontal=True, key="note_view_mode")
+        st.markdown("### Skill Definition")
+        skill["name"] = st.text_input("Skill name", value=skill.get("name", "Untitled Skill"))
+        skill["description"] = st.text_area(t("skill_desc"), value=skill.get("description", ""), height=140)
+        skill["prompt_template"] = st.text_area(t("skill_prompt"), value=skill.get("prompt_template", ""), height=140, placeholder="Optional: provide a strict output schema, constraints, etc.")
+        skill["updated_at"] = now_iso()
 
-        if view == t("text"):
-            st.session_state["note_md"] = st.text_area("note_md", value=st.session_state.get("note_md", ""), height=420)
-            st.caption("Preview")
-            render_markdown_preview(st.session_state.get("note_md", ""))
-        else:
-            st.session_state["note_md"] = st.text_area("Markdown (editable)", value=st.session_state.get("note_md", ""), height=280)
-            st.caption("Preview")
-            render_markdown_preview(st.session_state.get("note_md", ""))
+        md_download_button("Download skill.md", f"skill_{skill['id'][:8]}.md",
+                           f"# {skill['name']}\n\n- ID: `{skill['id']}`\n- Updated: `{skill['updated_at']}`\n\n## Description\n\n{skill['description']}\n\n## Prompt Template\n\n{skill['prompt_template']}\n")
 
-        divider()
-        st.subheader(t("history"))
-        if not st.session_state.get("note_history"):
-            st.caption("No history yet.")
-        else:
-            for i, h in enumerate(st.session_state["note_history"][:12]):
-                cols = st.columns([1.6, 1.2, 0.6])
-                cols[0].markdown(f"**{h['label']}**")
-                cols[1].caption(h["ts"])
-                if cols[2].button(t("restore"), key=f"restore_{i}", use_container_width=True):
-                    st.session_state["note_input"] = h["note_input"]
-                    st.session_state["note_md"] = h["note_md"]
-                    st.rerun()
-
-        card_close()
-
-elif active == "batch":
-    card_open(t("batch"), "Conveyor belt UI (simulation)")
-    st.subheader(t("batch_upload"))
-    ups = st.file_uploader(t("upload_files"), accept_multiple_files=True, key="batch_upload")
-    if ups:
-        new_files = []
-        for f in ups:
-            new_files.append({
-                "id": str(uuid.uuid4()),
-                "name": f.name,
-                "size": getattr(f, "size", 0),
-                "status": "queued",
-                "note": "",
-            })
-        st.session_state["batch_files"].extend(new_files)
-
-    st.subheader("Queue")
-    if st.session_state.get("batch_files"):
-        df = pd.DataFrame(st.session_state["batch_files"])
-        st.dataframe(df, use_container_width=True, hide_index=True)
+    st.markdown("---")
+    st.markdown("### " + t("doc_input"))
+    doc_mode = st.radio("Input type", options=["Paste", "Upload"], horizontal=True)
+    doc_text = ""
+    if doc_mode == "Paste":
+        doc_text = st.text_area("Paste document text", value=st.session_state.get("skill_doc_text", ""), height=180)
+        st.session_state.skill_doc_text = doc_text
     else:
-        st.caption("No files in queue.")
+        up = st.file_uploader("Upload doc", type=["txt", "md", "pdf"])
+        if up:
+            doc_text = read_uploaded_doc(up)
+            st.session_state.skill_doc_text = doc_text
+            st.caption(f"Loaded {len(doc_text)} characters.")
 
-    card_close()
+    st.markdown("### Execution")
+    model = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="skill_exec_model")
+    temp = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05, key="skill_exec_temp")
 
-elif active == "settings":
-    card_open(t("settings"), "Environment-first keys + in-page input when missing")
-    st.subheader(t("provider_keys"))
+    base_instruction = (
+        "You are a specialized agent.\n"
+        "Apply the following SKILL to the DOCUMENT.\n"
+        "Be faithful to the document; do not invent facts.\n"
+        "Output in Markdown unless asked otherwise.\n\n"
+    )
+    skill_block = f"SKILL:\n{skill['description']}\n"
+    if skill.get("prompt_template", "").strip():
+        skill_block += f"\nSKILL TEMPLATE:\n{skill['prompt_template']}\n"
+    doc_block = f"\nDOCUMENT:\n{doc_text}\n"
 
-    def key_block(provider: str, label: str):
-        has_env = bool(env_key(provider))
-        st.markdown(f"#### {label}")
-        if has_env:
-            wow_badge(f"{provider.upper()}: {t('env_detected')}", "complete")
-            st.caption("Key input disabled because environment key is present.")
-        else:
-            has_session = bool(get_api_key(provider))
-            wow_badge(
-                f"{provider.upper()}: {t('needs_key') if not has_session else 'OK (session)'}",
-                "idle" if not has_session else "complete"
+    if st.button(t("skill_execute"), use_container_width=True, disabled=not (skill["description"].strip() and doc_text.strip())):
+        provider = infer_provider(model)
+        prompt = base_instruction + skill_block + doc_block
+        st.session_state.job_queue += 1
+        try:
+            res = llm_call(provider=provider, model=model, prompt=prompt, temperature=temp)
+            st.session_state.skill_last_output = res.text
+            log_event("run_ok", "Skill execution ok", {**res.meta, "skill_id": skill["id"]})
+        except Exception as e:
+            set_provider_error(provider, str(e))
+            st.error(str(e))
+        finally:
+            st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
+
+    out = st.session_state.get("skill_last_output", "")
+    if out:
+        st.text_area("Output (editable)", value=out, height=240, key="skill_last_output")
+        st.markdown("#### Preview")
+        st.markdown(st.session_state.skill_last_output, unsafe_allow_html=True)
+        md_download_button(t("download_md"), f"skill_output_{skill['id'][:8]}.md", st.session_state.skill_last_output)
+
+    st.markdown("---")
+    st.markdown("### WOW Add-ons")
+
+    wow1, wow2, wow3 = st.tabs([t("skill_composer"), t("skill_qa"), t("skill_multipass")])
+
+    with wow1:
+        st.caption("Turn rough skill ideas into a structured skill card.")
+        m = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="skill_comp_model")
+        if st.button("Compose structured skill", use_container_width=True, disabled=not skill["description"].strip()):
+            provider = infer_provider(m)
+            prompt = (
+                "Rewrite the following skill into a structured Skill Card in Markdown with sections:\n"
+                "## Objective\n## Inputs\n## Constraints\n## Output Format\n## Quality Checklist\n## Example Output Skeleton\n\n"
+                f"RAW SKILL:\n{skill['description']}\n"
             )
-            k = st.text_input(
-                label,
-                type="password",
-                value="",
-                placeholder="Paste API key here (stored only in session)",
-                key=f"key_input_{provider}",
+            st.session_state.job_queue += 1
+            try:
+                res = llm_call(provider=provider, model=m, prompt=prompt, temperature=0.2)
+                st.markdown(res.text, unsafe_allow_html=True)
+                log_event("run_ok", "Skill Composer ok", {**res.meta, "skill_id": skill["id"]})
+            except Exception as e:
+                set_provider_error(provider, str(e))
+                st.error(str(e))
+            finally:
+                st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
+
+    with wow2:
+        st.caption("Evaluate the last output for completeness, formatting adherence, and grounding.")
+        m = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="skill_qa_model")
+        if st.button("Run QA Harness", use_container_width=True, disabled=not (out.strip() and doc_text.strip())):
+            provider = infer_provider(m)
+            prompt = (
+                "Evaluate the OUTPUT against the DOCUMENT and the SKILL.\n"
+                "Return Markdown with:\n"
+                "## Scorecard (Completeness, Grounding, Formatting, Clarity) 0-10\n"
+                "## Findings (bullet list)\n"
+                "## Missing Items\n"
+                "## Suggested Improvements (actionable)\n\n"
+                f"SKILL:\n{skill['description']}\n\n"
+                f"DOCUMENT:\n{doc_text[:18000]}\n\n"
+                f"OUTPUT:\n{out}\n"
             )
-            if st.button(f"{t('save_in_session')} — {provider.upper()}", use_container_width=True, key=f"save_{provider}"):
-                api_keys = ensure_api_keys_dict()
-                api_keys[provider] = (k or "").strip()
-                st.session_state["api_keys"] = api_keys
-                st.rerun()
-        divider()
+            st.session_state.job_queue += 1
+            try:
+                res = llm_call(provider=provider, model=m, prompt=prompt, temperature=0.2)
+                st.markdown(res.text, unsafe_allow_html=True)
+                log_event("run_ok", "Skill QA ok", {**res.meta, "skill_id": skill["id"]})
+            except Exception as e:
+                set_provider_error(provider, str(e))
+                st.error(str(e))
+            finally:
+                st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
 
-    key_block("gemini", t("gemini_key"))
-    key_block("openai", t("openai_key"))
-    key_block("anthropic", t("anthropic_key"))
-    key_block("grok", t("grok_key"))
+    with wow3:
+        st.caption("Run the skill in staged passes with editable intermediate artifacts.")
+        m = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="skill_mp_model")
+        if "skill_mp_pass1" not in st.session_state:
+            st.session_state.skill_mp_pass1 = ""
+            st.session_state.skill_mp_pass2 = ""
+            st.session_state.skill_mp_pass3 = ""
 
-    st.caption(t("security_note"))
-    card_close()
+        colA, colB, colC = st.columns(3)
+        with colA:
+            if st.button("Pass 1: Extract facts", use_container_width=True, disabled=not doc_text.strip()):
+                provider = infer_provider(m)
+                prompt = (
+                    "Extract key facts from the document as bullet points. No opinions.\n"
+                    f"DOCUMENT:\n{doc_text}"
+                )
+                st.session_state.job_queue += 1
+                try:
+                    res = llm_call(provider=provider, model=m, prompt=prompt, temperature=0.1)
+                    st.session_state.skill_mp_pass1 = res.text
+                    log_event("run_ok", "Skill multipass pass1 ok", {**res.meta, "skill_id": skill["id"]})
+                except Exception as e:
+                    set_provider_error(provider, str(e))
+                    st.error(str(e))
+                finally:
+                    st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
 
-elif active == "about":
-    card_open(t("about"), "Spec-driven implementation • agents.yaml • SKILL.md")
-    st.markdown("### " + t("skill_md"))
-    skill = read_text_file("SKILL.md")
-    if skill.strip():
-        st.markdown(skill)
-    else:
-        st.caption("SKILL.md not found (optional but recommended).")
+        with colB:
+            if st.button("Pass 2: Synthesize", use_container_width=True, disabled=not st.session_state.skill_mp_pass1.strip()):
+                provider = infer_provider(m)
+                prompt = (
+                    "Synthesize the extracted facts into a coherent intermediate analysis.\n"
+                    f"SKILL:\n{skill['description']}\n\n"
+                    f"FACTS:\n{st.session_state.skill_mp_pass1}"
+                )
+                st.session_state.job_queue += 1
+                try:
+                    res = llm_call(provider=provider, model=m, prompt=prompt, temperature=0.2)
+                    st.session_state.skill_mp_pass2 = res.text
+                    log_event("run_ok", "Skill multipass pass2 ok", {**res.meta, "skill_id": skill["id"]})
+                except Exception as e:
+                    set_provider_error(provider, str(e))
+                    st.error(str(e))
+                finally:
+                    st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
 
-    divider()
+        with colC:
+            if st.button("Pass 3: Format final output", use_container_width=True, disabled=not st.session_state.skill_mp_pass2.strip()):
+                provider = infer_provider(m)
+                prompt = (
+                    "Produce the final output in polished Markdown.\n"
+                    "Follow the skill requirements and any formatting template.\n\n"
+                    f"SKILL:\n{skill['description']}\n"
+                    f"TEMPLATE:\n{skill.get('prompt_template','')}\n\n"
+                    f"INTERMEDIATE:\n{st.session_state.skill_mp_pass2}"
+                )
+                st.session_state.job_queue += 1
+                try:
+                    res = llm_call(provider=provider, model=m, prompt=prompt, temperature=0.2)
+                    st.session_state.skill_mp_pass3 = res.text
+                    log_event("run_ok", "Skill multipass pass3 ok", {**res.meta, "skill_id": skill["id"]})
+                except Exception as e:
+                    set_provider_error(provider, str(e))
+                    st.error(str(e))
+                finally:
+                    st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
 
-    st.markdown("### " + t("agents_yaml"))
-    agents_raw = read_text_file("agents.yaml")
-    if agents_raw.strip():
-        st.code(agents_raw, language="yaml")
-    else:
-        st.caption("agents.yaml not found. App is running with fallback default steps.")
+        st.markdown("#### Pass 1 (editable)")
+        st.session_state.skill_mp_pass1 = st.text_area("Pass 1", value=st.session_state.skill_mp_pass1, height=140)
+        st.markdown("#### Pass 2 (editable)")
+        st.session_state.skill_mp_pass2 = st.text_area("Pass 2", value=st.session_state.skill_mp_pass2, height=140)
+        st.markdown("#### Pass 3 (editable)")
+        st.session_state.skill_mp_pass3 = st.text_area("Pass 3", value=st.session_state.skill_mp_pass3, height=180)
+        if st.session_state.skill_mp_pass3.strip():
+            st.markdown("#### Preview")
+            st.markdown(st.session_state.skill_mp_pass3, unsafe_allow_html=True)
 
-    divider()
-    st.markdown("### Runtime")
-    st.write({
-        "version": APP_VERSION,
-        "lang": st.session_state["lang"],
-        "theme_mode": st.session_state["theme_mode"],
-        "painter": st.session_state["painter"],
-        "steps": len(st.session_state["chain_steps"]),
+def page_officer_tools() -> None:
+    st.subheader(t("nav_officer"))
+    st.caption("Compliance / review workflows can be implemented as agents in agents.yaml. This view provides a structured wrapper.")
+
+    st.markdown("### Quick Compliance Check")
+    model = st.selectbox(t("model"), options=sum(MODEL_CATALOG.values(), []), index=0, key="officer_model")
+    temp = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05, key="officer_temp")
+    doc = st.text_area("Paste content to review", value="", height=200)
+    checklist = st.text_area("Checklist (one per line)", value="PII present?\nClaims grounded?\nSensitive data exposure?\nPolicy risks?", height=120)
+
+    if st.button("Run review", use_container_width=True, disabled=not doc.strip()):
+        provider = infer_provider(model)
+        prompt = (
+            "Review the content against the checklist.\n"
+            "Return Markdown with:\n"
+            "## Findings (table: Item | Status (Pass/Fail/Unknown) | Evidence quote | Recommendation)\n"
+            "## Redactions (if needed)\n"
+            "## Final recommendation\n\n"
+            f"CHECKLIST:\n{checklist}\n\n"
+            f"CONTENT:\n{doc}"
+        )
+        st.session_state.job_queue += 1
+        try:
+            res = llm_call(provider=provider, model=model, prompt=prompt, temperature=temp)
+            st.markdown(res.text, unsafe_allow_html=True)
+            log_event("run_ok", "Officer review ok", {**res.meta})
+        except Exception as e:
+            set_provider_error(provider, str(e))
+            st.error(str(e))
+        finally:
+            st.session_state.job_queue = max(0, st.session_state.job_queue - 1)
+
+def page_settings() -> None:
+    st.subheader(t("nav_settings"))
+    st.markdown("### " + t("provider_status"))
+
+    for provider in ["openai", "gemini", "anthropic", "grok"]:
+        level, status_txt = provider_status(provider)
+        st.markdown(f"#### {provider.upper()}")
+        env_key = get_env_key(provider)
+        if env_key:
+            st.success(t("configured_env"))
+        else:
+            if get_effective_key(provider):
+                st.info(t("session_key"))
+            else:
+                st.warning(t("missing_key"))
+
+            new_key = st.text_input(t("key_input"), value="", type="password", key=f"key_in_{provider}")
+            colA, colB = st.columns([1.0, 1.0])
+            with colA:
+                if st.button("Set session key", key=f"set_{provider}", use_container_width=True):
+                    if new_key.strip():
+                        st.session_state.session_keys[provider] = new_key.strip()
+                        log_event("ui", "Session key set", {"provider": provider})
+                        st.success("Saved to session.")
+            with colB:
+                if st.button(t("clear_session_key"), key=f"clr_{provider}", use_container_width=True):
+                    st.session_state.session_keys.pop(provider, None)
+                    log_event("ui", "Session key cleared", {"provider": provider})
+                    st.success("Cleared.")
+
+        # Grok extra settings
+        if provider == "grok":
+            st.markdown("**Grok Settings**")
+            st.session_state.settings_grok_base_url = st.text_input("Base URL", value=st.session_state.settings_grok_base_url)
+            st.session_state.settings_grok_env_name = st.text_input("Environment variable name", value=st.session_state.settings_grok_env_name)
+
+        if provider == "anthropic":
+            st.markdown("**Anthropic model list (editable)**")
+            models_txt = st.text_area("Models (one per line)", value="\n".join(st.session_state.settings_anthropic_models), height=120)
+            st.session_state.settings_anthropic_models = [x.strip() for x in models_txt.splitlines() if x.strip()]
+            MODEL_CATALOG["anthropic"] = st.session_state.settings_anthropic_models
+            for m in MODEL_CATALOG["anthropic"]:
+                MODEL_PROVIDER_HINTS[m] = "anthropic"
+
+    st.markdown("---")
+    st.markdown("### Diagnostics")
+    st.json({
+        "is_hf_spaces": is_hf_spaces(),
+        "workspace_root": st.session_state.get("dir_workspace_root"),
+        "agents_yaml_present": os.path.exists("agents.yaml"),
+        "installed": {
+            "yaml": yaml is not None,
+            "openai_sdk": OpenAI is not None,
+            "google_genai": genai is not None,
+            "anthropic_sdk": anthropic is not None,
+            "pytesseract": pytesseract is not None,
+            "pdf2image": convert_from_path is not None,
+            "pypdf": PdfReader is not None,
+            "pandas": pd is not None,
+            "altair": alt is not None,
+        }
     })
-    card_close()
+
+
+# -------------------------
+# Main App
+# -------------------------
+
+def main() -> None:
+    st.set_page_config(page_title=APP_TITLE_EN, layout="wide")
+    ensure_session_defaults()
+    inject_css()
+
+    ui_header_controls()
+    ui_status_bar()
+
+    st.sidebar.markdown(f"### {t('title')}")
+    nav = st.sidebar.radio(
+        "Navigation",
+        [
+            t("nav_dashboard"),
+            t("nav_agents"),
+            t("nav_pipeline"),
+            t("nav_brain"),
+            t("nav_notes"),
+            t("nav_directory"),
+            t("nav_skill"),
+            t("nav_officer"),
+            t("nav_settings"),
+        ],
+    )
+
+    if nav == t("nav_dashboard"):
+        page_dashboard()
+    elif nav == t("nav_agents"):
+        page_agents()
+    elif nav == t("nav_pipeline"):
+        page_pipeline()
+    elif nav == t("nav_brain"):
+        page_brain()
+    elif nav == t("nav_notes"):
+        page_notes()
+    elif nav == t("nav_directory"):
+        page_directory_ocr()
+    elif nav == t("nav_skill"):
+        page_skill_runner()
+    elif nav == t("nav_officer"):
+        page_officer_tools()
+    elif nav == t("nav_settings"):
+        page_settings()
+
+    # Footer
+    st.markdown("---")
+    st.caption("Artistic Agentic Flow — WOW UI + multi-provider agents + notes + directory/OCR + skills. Keys are never exported.")
+
+
+if __name__ == "__main__":
+    main()
